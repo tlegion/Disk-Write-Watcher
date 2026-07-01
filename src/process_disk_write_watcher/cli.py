@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+from dataclasses import asdict
 import json
 import signal
 import sys
@@ -14,10 +15,14 @@ from types import FrameType
 
 from process_disk_write_watcher.backends import default_backend
 from process_disk_write_watcher.backends.base import ProcessIoBackend
+from process_disk_write_watcher.alerts import AlertConfig, AlertEngine
 from process_disk_write_watcher.codex_churn import CodexChurnSampler
+from process_disk_write_watcher.config import GIB, MIB, Stage1Config
+from process_disk_write_watcher.jsonl import append_jsonl, log_paths
+from process_disk_write_watcher.observation import RollingWriteWindow, observations_from_samples
 from process_disk_write_watcher.paths import ensure_runtime_dirs
 from process_disk_write_watcher.runtime import clear_stop_request, create_stop_request, stop_requested
-from process_disk_write_watcher.sampler import ProcessSampler, aggregate_by_app
+from process_disk_write_watcher.sampler import ProcessSampler
 
 
 MIN_RUN_INTERVAL_SECONDS = 60.0
@@ -133,15 +138,29 @@ def _run(
     backend_factory: Callable[[], ProcessIoBackend] = default_backend,
     stop_event: threading.Event | None = None,
     wait_for_interval: Callable[..., _WaitResult] = _wait_for_reporting_interval,
+    stage1_config: Stage1Config | None = None,
+    now: Callable[[], float] = time.monotonic,
 ) -> int:
     ensure_runtime_dirs(root)
     if not respect_existing_stop_request:
         clear_stop_request(root)
 
+    config = stage1_config or Stage1Config(sample_interval_seconds=interval)
     active_stop_event = stop_event or threading.Event()
     emitted_samples = 0
-    started = time.monotonic()
+    started = now()
+    last_summary_at = started
+    alert_count_since_summary = 0
     sampler = ProcessSampler(backend_factory(), expected_interval_seconds=interval)
+    rolling_window = RollingWriteWindow(config.rolling_window_seconds)
+    alert_engine = AlertEngine(
+        AlertConfig(
+            sustained_write_rate_bytes_per_second=config.sustained_write_threshold_bytes_per_second,
+            sustained_duration_seconds=config.sustained_duration_seconds,
+            rolling_total_threshold_bytes=config.rolling_total_threshold_bytes,
+        )
+    )
+    paths = log_paths(root)
 
     try:
         with _shutdown_signals(active_stop_event):
@@ -153,6 +172,7 @@ def _run(
                     stop_event=active_stop_event,
                     started_monotonic=started,
                     duration_seconds=duration_seconds,
+                    now=now,
                 )
                 if wait_result == _WaitResult.STOP_FILE:
                     print("shutdown requested by stop file", file=sys.stderr, flush=True)
@@ -165,8 +185,15 @@ def _run(
                     break
 
                 snapshot = sampler.sample()
-                aggregates = aggregate_by_app(snapshot.samples)
-                top = sorted(aggregates.values(), key=lambda item: item.write_delta, reverse=True)[:10]
+                observations = tuple(
+                    rolling_window.add(observation) for observation in observations_from_samples(snapshot.samples)
+                )
+                alerts = alert_engine.evaluate(observations)
+                for alert in alerts:
+                    append_jsonl(paths["alerts"], asdict(alert))
+                alert_count_since_summary += len(alerts)
+                top_write_apps = sorted(observations, key=lambda item: item.write_delta, reverse=True)[:10]
+                top_rolling_apps = sorted(observations, key=lambda item: item.rolling_total_bytes, reverse=True)[:10]
                 print(
                     json.dumps(
                         {
@@ -174,15 +201,56 @@ def _run(
                             "platform": snapshot.platform,
                             "sample_count": snapshot.successful_count,
                             "top_write_apps": [
-                                {"app_key": item.app_key, "write_delta": item.write_delta, "pids": item.pids}
-                                for item in top
+                                {
+                                    "app_key": item.app_key,
+                                    "display_name": item.display_name,
+                                    "write_delta": item.write_delta,
+                                    "write_rate_bytes_per_second": item.write_rate_bytes_per_second,
+                                    "pids": item.pids,
+                                }
+                                for item in top_write_apps
                             ],
                         },
+                        ensure_ascii=False,
                         sort_keys=True,
                     ),
                     flush=True,
                 )
                 emitted_samples += 1
+                current_monotonic = now()
+                if current_monotonic - last_summary_at >= config.summary_interval_seconds:
+                    append_jsonl(
+                        paths["summary"],
+                        {
+                            "timestamp": snapshot.timestamp,
+                            "platform": snapshot.platform,
+                            "sample_count": snapshot.successful_count,
+                            "inaccessible_count": snapshot.inaccessible_count,
+                            "skipped_count": snapshot.skipped_count,
+                            "top_apps_by_write_delta": [
+                                {
+                                    "app_key": item.app_key,
+                                    "display_name": item.display_name,
+                                    "write_delta": item.write_delta,
+                                    "write_rate_bytes_per_second": item.write_rate_bytes_per_second,
+                                    "pids": item.pids,
+                                }
+                                for item in top_write_apps
+                            ],
+                            "top_apps_by_rolling_total_bytes": [
+                                {
+                                    "app_key": item.app_key,
+                                    "display_name": item.display_name,
+                                    "rolling_total_bytes": item.rolling_total_bytes,
+                                    "pids": item.pids,
+                                }
+                                for item in top_rolling_apps
+                            ],
+                            "alert_count": alert_count_since_summary,
+                        },
+                    )
+                    last_summary_at = current_monotonic
+                    alert_count_since_summary = 0
                 if max_samples is not None and emitted_samples >= max_samples:
                     print("sample limit reached; stopping", file=sys.stderr, flush=True)
                     break
@@ -241,6 +309,18 @@ def _run_interval(value: str) -> float:
     return interval
 
 
+def _mib_per_second(value: str) -> float:
+    return _positive_float(value) * MIB
+
+
+def _minutes(value: str) -> float:
+    return _positive_float(value) * 60
+
+
+def _gib(value: str) -> float:
+    return _positive_float(value) * GIB
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="process_disk_write_watcher")
     parser.add_argument("--root", help="Project root for runtime state, logs, and exports.")
@@ -248,6 +328,10 @@ def build_parser() -> argparse.ArgumentParser:
     subparsers.add_parser("sample-once")
     run = subparsers.add_parser("run")
     run.add_argument("--interval", type=_run_interval, default=300.0)
+    run.add_argument("--summary-every", type=_positive_float, default=1800.0)
+    run.add_argument("--sustained-mib-per-sec", type=_mib_per_second, default=1.0 * MIB)
+    run.add_argument("--sustained-minutes", type=_minutes, default=30.0 * 60)
+    run.add_argument("--rolling-gib", type=_gib, default=20.0 * GIB)
     run.add_argument("--max-samples", type=_positive_int)
     run.add_argument("--duration-seconds", type=_positive_float)
     run.add_argument(
@@ -260,8 +344,17 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _validate_run_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+    if args.command != "run":
+        return
+    if args.summary_every < args.interval:
+        parser.error("--summary-every must be greater than or equal to --interval in normal mode")
+
+
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    _validate_run_args(parser, args)
     if args.command == "sample-once":
         return _sample_once(args.root)
     if args.command == "run":
@@ -271,6 +364,13 @@ def main(argv: list[str] | None = None) -> int:
             max_samples=args.max_samples,
             duration_seconds=args.duration_seconds,
             respect_existing_stop_request=args.respect_existing_stop_request,
+            stage1_config=Stage1Config(
+                sample_interval_seconds=args.interval,
+                summary_interval_seconds=args.summary_every,
+                sustained_write_threshold_bytes_per_second=args.sustained_mib_per_sec,
+                sustained_duration_seconds=args.sustained_minutes,
+                rolling_total_threshold_bytes=args.rolling_gib,
+            ),
         )
     if args.command == "codex-churn-once":
         return _codex_churn_once(args.root)

@@ -37,6 +37,7 @@ python -m pytest
 ```bash
 python -m process_disk_write_watcher --root . sample-once
 python -m process_disk_write_watcher --root . run --interval 60 --max-samples 2
+python -m process_disk_write_watcher --root . run --interval 300 --summary-every 1800
 python -m process_disk_write_watcher --root . codex-churn-once
 python -m process_disk_write_watcher --root . stop
 ```
@@ -44,6 +45,22 @@ python -m process_disk_write_watcher --root . stop
 `--root` controls where `state/`, `logs/`, and `exports/` are created. If omitted, the tool walks upward from the package/current location to find `pyproject.toml`. `run --interval` defaults to 300 seconds and must be at least 60 seconds in normal mode. For safe smoke testing, use `--max-samples` or `--duration-seconds` so the process exits on its own.
 
 `sample-once` prints a structured process snapshot summary. `run` performs repeated samples and reports process/app deltas. `stop` creates `state/stop.request` under the selected project root; a running monitor consumes that file and exits cleanly. Ctrl+C and SIGTERM should also stop `run` cleanly. `codex-churn-once` samples Codex SQLite log file sizes and mtimes only; it does not read file contents.
+
+## Stage 1 Observation
+
+`run` keeps persistent output deliberately small:
+
+- `logs/summary.jsonl` receives one bounded summary every `--summary-every` seconds.
+- `logs/alerts.jsonl` receives alert events immediately when thresholds are crossed.
+- Detailed per-process samples are not written to disk by default.
+
+Default alert thresholds are:
+
+- sustained write rate: `--sustained-mib-per-sec 1`
+- sustained duration: `--sustained-minutes 30`
+- rolling total: `--rolling-gib 20` over 24 hours
+
+Summary records include top apps by recent write delta and rolling 24h total, capped to 10 entries each. App-level alerting uses aggregated multi-process app activity, while PID-level samples remain the source data.
 
 ## Windows Boundary
 

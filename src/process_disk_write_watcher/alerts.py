@@ -2,25 +2,25 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from process_disk_write_watcher.models import AlertEvent, GapStatus, ProcessSample
+from process_disk_write_watcher.config import GIB, MIB
+from process_disk_write_watcher.models import AlertEvent, AppObservation, GapStatus
 
-MB = 1024 * 1024
-GB = 1024 * 1024 * 1024
+MB = MIB
+GB = GIB
 
 
 @dataclass(frozen=True, slots=True)
 class AlertConfig:
-    sustained_write_rate_bytes_per_second: float = 1 * MB
+    sustained_write_rate_bytes_per_second: float = 1.0 * MB
     sustained_duration_seconds: float = 30 * 60
-    daily_write_threshold_bytes: int = 20 * GB
+    rolling_total_threshold_bytes: float = 20.0 * GB
 
 
 @dataclass(slots=True)
 class _SubjectState:
     continuous_high_write_seconds: float = 0.0
-    daily_total_bytes: int = 0
     sustained_alerted: bool = False
-    daily_alerted: bool = False
+    rolling_alerted: bool = False
 
 
 class AlertEngine:
@@ -28,33 +28,39 @@ class AlertEngine:
         self.config = config or AlertConfig()
         self._states: dict[str, _SubjectState] = {}
 
-    def evaluate(self, samples: list[ProcessSample] | tuple[ProcessSample, ...]) -> list[AlertEvent]:
+    def evaluate(self, observations: list[AppObservation] | tuple[AppObservation, ...]) -> list[AlertEvent]:
         events: list[AlertEvent] = []
-        for sample in samples:
-            key = sample.identity.app_key
-            state = self._states.setdefault(key, _SubjectState())
-            state.daily_total_bytes += max(sample.write_delta, 0)
+        for observation in observations:
+            state = self._states.setdefault(observation.app_key, _SubjectState())
 
-            if state.daily_total_bytes >= self.config.daily_write_threshold_bytes and not state.daily_alerted:
-                state.daily_alerted = True
+            if (
+                observation.rolling_total_bytes >= self.config.rolling_total_threshold_bytes
+                and not state.rolling_alerted
+            ):
+                state.rolling_alerted = True
                 events.append(
                     AlertEvent(
-                        timestamp=sample.timestamp,
-                        alert_type="daily_write_threshold",
-                        subject_key=key,
-                        message="Daily write total threshold exceeded.",
-                        observed_value=float(state.daily_total_bytes),
-                        threshold=float(self.config.daily_write_threshold_bytes),
+                        timestamp=observation.timestamp,
+                        alert_type="rolling_total",
+                        app_key=observation.app_key,
+                        display_name=observation.display_name,
+                        pid_list=observation.pids,
+                        observed_value=float(observation.rolling_total_bytes),
+                        threshold=float(self.config.rolling_total_threshold_bytes),
+                        recommended_user_action="Review the app's recent disk activity and pause or quit it if unexpected.",
+                        metadata={"window": "24h"},
                     )
                 )
+            elif observation.rolling_total_bytes < self.config.rolling_total_threshold_bytes:
+                state.rolling_alerted = False
 
-            if sample.gap_status == GapStatus.SUSPENDED_GAP_DETECTED:
+            if observation.gap_status == GapStatus.SUSPENDED_GAP_DETECTED:
                 state.continuous_high_write_seconds = 0.0
+                state.sustained_alerted = False
                 continue
 
-            rate = sample.write_delta / sample.sample_gap_seconds if sample.sample_gap_seconds > 0 else 0.0
-            if rate >= self.config.sustained_write_rate_bytes_per_second:
-                state.continuous_high_write_seconds += sample.sample_gap_seconds
+            if observation.write_rate_bytes_per_second >= self.config.sustained_write_rate_bytes_per_second:
+                state.continuous_high_write_seconds += observation.sample_gap_seconds
             else:
                 state.continuous_high_write_seconds = 0.0
                 state.sustained_alerted = False
@@ -66,12 +72,14 @@ class AlertEngine:
                 state.sustained_alerted = True
                 events.append(
                     AlertEvent(
-                        timestamp=sample.timestamp,
-                        alert_type="sustained_write_rate",
-                        subject_key=key,
-                        message="Sustained write rate threshold exceeded.",
-                        observed_value=rate,
+                        timestamp=observation.timestamp,
+                        alert_type="sustained_rate",
+                        app_key=observation.app_key,
+                        display_name=observation.display_name,
+                        pid_list=observation.pids,
+                        observed_value=observation.write_rate_bytes_per_second,
                         threshold=self.config.sustained_write_rate_bytes_per_second,
+                        recommended_user_action="Review the app and stop the workload if sustained writes are unexpected.",
                         metadata={"duration_seconds": state.continuous_high_write_seconds},
                     )
                 )

@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import json
 import threading
 
 import pytest
 
 from process_disk_write_watcher.backends.fake import FakeBackend
-from process_disk_write_watcher.cli import _WaitResult, _run, _stop, _wait_for_reporting_interval, build_parser
+from process_disk_write_watcher.cli import _WaitResult, _run, _stop, _wait_for_reporting_interval, build_parser, main
+from process_disk_write_watcher.config import Stage1Config
 from process_disk_write_watcher.runtime import create_stop_request, stop_request_path
 
 
@@ -67,6 +69,11 @@ def test_cli_run_max_samples_rejects_invalid_values(value: str) -> None:
 def test_cli_run_duration_seconds_rejects_invalid_values(value: str) -> None:
     with pytest.raises(SystemExit):
         build_parser().parse_args(["run", "--duration-seconds", value])
+
+
+def test_cli_rejects_summary_every_lower_than_interval() -> None:
+    with pytest.raises(SystemExit):
+        main(["run", "--interval", "60", "--summary-every", "30", "--max-samples", "1"])
 
 
 def test_run_max_samples_exits_without_ctrl_c(tmp_path, capsys) -> None:
@@ -244,6 +251,56 @@ def test_run_writes_runtime_files_only_under_explicit_root(tmp_path, monkeypatch
     assert (explicit_root / "logs").is_dir()
     assert (explicit_root / "exports").is_dir()
     assert not (arbitrary_cwd / "state").exists()
+
+
+def test_summary_jsonl_writes_only_when_summary_interval_elapses(tmp_path) -> None:
+    clock = {"now": 0.0}
+
+    def fake_wait(**_kwargs) -> _WaitResult:
+        clock["now"] += 30.0
+        return _WaitResult.INTERVAL_ELAPSED
+
+    result = _run(
+        60,
+        tmp_path,
+        max_samples=2,
+        backend_factory=lambda: _fake_backend(),
+        wait_for_interval=fake_wait,
+        now=lambda: clock["now"],
+        stage1_config=Stage1Config(sample_interval_seconds=60, summary_interval_seconds=60),
+    )
+
+    summary_path = tmp_path / "logs" / "summary.jsonl"
+    lines = summary_path.read_text(encoding="utf-8").splitlines()
+    assert result == 0
+    assert len(lines) == 1
+    record = json.loads(lines[0])
+    assert len(record["top_apps_by_write_delta"]) <= 10
+    assert len(record["top_apps_by_rolling_total_bytes"]) <= 10
+
+
+def test_alert_jsonl_appends_immediately(tmp_path) -> None:
+    result = _run(
+        60,
+        tmp_path,
+        max_samples=1,
+        backend_factory=lambda: _fake_backend(),
+        wait_for_interval=lambda **_kwargs: _WaitResult.INTERVAL_ELAPSED,
+        stage1_config=Stage1Config(
+            sample_interval_seconds=60,
+            summary_interval_seconds=3600,
+            rolling_total_threshold_bytes=1,
+            sustained_write_threshold_bytes_per_second=1_000_000,
+        ),
+    )
+
+    alert_path = tmp_path / "logs" / "alerts.jsonl"
+    lines = alert_path.read_text(encoding="utf-8").splitlines()
+    assert result == 0
+    assert len(lines) == 1
+    record = json.loads(lines[0])
+    assert record["alert_type"] == "rolling_total"
+    assert record["display_name"] == "writer"
 
 
 def test_run_handles_keyboard_interrupt(capsys, tmp_path) -> None:
