@@ -5,8 +5,8 @@ import threading
 import pytest
 
 from process_disk_write_watcher.backends.fake import FakeBackend
-from process_disk_write_watcher.cli import _run, _stop, build_parser
-from process_disk_write_watcher.runtime import stop_request_path
+from process_disk_write_watcher.cli import _WaitResult, _run, _stop, _wait_for_reporting_interval, build_parser
+from process_disk_write_watcher.runtime import create_stop_request, stop_request_path
 
 
 def _fake_backend(sample_count: int = 4) -> FakeBackend:
@@ -70,17 +70,61 @@ def test_cli_run_duration_seconds_rejects_invalid_values(value: str) -> None:
 
 
 def test_run_max_samples_exits_without_ctrl_c(tmp_path, capsys) -> None:
+    wait_calls = 0
+
+    def fake_wait(**_kwargs) -> _WaitResult:
+        nonlocal wait_calls
+        wait_calls += 1
+        return _WaitResult.INTERVAL_ELAPSED
+
     result = _run(
         60,
         tmp_path,
         max_samples=2,
         backend_factory=lambda: _fake_backend(),
+        wait_for_interval=fake_wait,
     )
 
     output = capsys.readouterr()
     assert result == 0
+    assert wait_calls == 2
     assert output.out.count('"top_write_apps"') == 2
     assert "sample limit reached" in output.err
+
+
+def test_run_does_not_emit_before_interval_elapsed(tmp_path, capsys) -> None:
+    result = _run(
+        60,
+        tmp_path,
+        duration_seconds=1,
+        backend_factory=lambda: _fake_backend(),
+        wait_for_interval=lambda **_kwargs: _WaitResult.DURATION_ELAPSED,
+    )
+
+    output = capsys.readouterr()
+    assert result == 0
+    assert '"top_write_apps"' not in output.out
+    assert "duration limit reached" in output.err
+
+
+def test_run_max_samples_does_not_bypass_interval_waiting(tmp_path, capsys) -> None:
+    wait_results = [_WaitResult.INTERVAL_ELAPSED, _WaitResult.INTERVAL_ELAPSED]
+
+    def fake_wait(**_kwargs) -> _WaitResult:
+        return wait_results.pop(0)
+
+    result = _run(
+        60,
+        tmp_path,
+        max_samples=2,
+        backend_factory=lambda: _fake_backend(),
+        wait_for_interval=fake_wait,
+    )
+
+    output = capsys.readouterr()
+    assert result == 0
+    assert wait_results == []
+    assert output.out.count('"top_write_apps"') == 2
 
 
 def test_stop_command_creates_stop_request_under_root(tmp_path, capsys) -> None:
@@ -111,12 +155,70 @@ def test_run_consumes_existing_stop_request_and_exits(tmp_path, capsys) -> None:
     assert "shutdown requested by stop file" in output.err
 
 
+def test_wait_consumes_stop_request_created_during_wait(tmp_path) -> None:
+    class StopDuringWait:
+        def __init__(self) -> None:
+            self.waits = 0
+
+        def is_set(self) -> bool:
+            return False
+
+        def wait(self, _seconds: float) -> bool:
+            self.waits += 1
+            create_stop_request(tmp_path)
+            return False
+
+    stop_event = StopDuringWait()
+
+    result = _wait_for_reporting_interval(
+        interval=60,
+        root=tmp_path,
+        stop_event=stop_event,  # type: ignore[arg-type]
+        started_monotonic=0,
+        duration_seconds=None,
+        now=lambda: 0,
+    )
+
+    assert result == _WaitResult.STOP_FILE
+    assert stop_event.waits == 1
+    assert not stop_request_path(tmp_path).exists()
+
+
+def test_wait_duration_limit_can_end_run_during_wait(tmp_path) -> None:
+    clock = {"now": 0.0}
+
+    class DurationDuringWait:
+        def is_set(self) -> bool:
+            return False
+
+        def wait(self, _seconds: float) -> bool:
+            clock["now"] = 11.0
+            return False
+
+    result = _wait_for_reporting_interval(
+        interval=60,
+        root=tmp_path,
+        stop_event=DurationDuringWait(),  # type: ignore[arg-type]
+        started_monotonic=0,
+        duration_seconds=10,
+        now=lambda: clock["now"],
+    )
+
+    assert result == _WaitResult.DURATION_ELAPSED
+
+
 def test_run_clears_stale_stop_request_by_default(tmp_path) -> None:
     path = stop_request_path(tmp_path)
     path.parent.mkdir(parents=True)
     path.write_text("stop\n", encoding="utf-8")
 
-    result = _run(60, tmp_path, max_samples=1, backend_factory=lambda: _fake_backend())
+    result = _run(
+        60,
+        tmp_path,
+        max_samples=1,
+        backend_factory=lambda: _fake_backend(),
+        wait_for_interval=lambda **_kwargs: _WaitResult.INTERVAL_ELAPSED,
+    )
 
     assert result == 0
     assert not path.exists()
@@ -129,7 +231,13 @@ def test_run_writes_runtime_files_only_under_explicit_root(tmp_path, monkeypatch
     arbitrary_cwd.mkdir()
     monkeypatch.chdir(arbitrary_cwd)
 
-    result = _run(60, explicit_root, max_samples=1, backend_factory=lambda: _fake_backend())
+    result = _run(
+        60,
+        explicit_root,
+        max_samples=1,
+        backend_factory=lambda: _fake_backend(),
+        wait_for_interval=lambda **_kwargs: _WaitResult.INTERVAL_ELAPSED,
+    )
 
     assert result == 0
     assert (explicit_root / "state").is_dir()

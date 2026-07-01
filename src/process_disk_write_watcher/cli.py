@@ -8,6 +8,7 @@ import threading
 import time
 from collections.abc import Callable
 from contextlib import contextmanager
+from enum import StrEnum
 from pathlib import Path
 from types import FrameType
 
@@ -20,6 +21,13 @@ from process_disk_write_watcher.sampler import ProcessSampler, aggregate_by_app
 
 
 MIN_RUN_INTERVAL_SECONDS = 60.0
+
+
+class _WaitResult(StrEnum):
+    INTERVAL_ELAPSED = "interval_elapsed"
+    STOP_EVENT = "stop_event"
+    STOP_FILE = "stop_file"
+    DURATION_ELAPSED = "duration_elapsed"
 
 
 def _sample_once(root: str | None) -> int:
@@ -81,6 +89,40 @@ def _positive_float(value: str) -> float:
     return parsed
 
 
+def _wait_for_reporting_interval(
+    *,
+    interval: float,
+    root: str | Path | None,
+    stop_event: threading.Event,
+    started_monotonic: float,
+    duration_seconds: float | None,
+    now: Callable[[], float] = time.monotonic,
+) -> _WaitResult:
+    wait_started = now()
+    while not stop_event.is_set():
+        if stop_requested(root):
+            clear_stop_request(root)
+            return _WaitResult.STOP_FILE
+
+        elapsed_total = now() - started_monotonic
+        if duration_seconds is not None and elapsed_total >= duration_seconds:
+            return _WaitResult.DURATION_ELAPSED
+
+        remaining_interval = interval - (now() - wait_started)
+        if remaining_interval <= 0:
+            return _WaitResult.INTERVAL_ELAPSED
+
+        wait_seconds = remaining_interval
+        if duration_seconds is not None:
+            wait_seconds = min(wait_seconds, duration_seconds - elapsed_total)
+        if wait_seconds <= 0:
+            return _WaitResult.DURATION_ELAPSED
+
+        stop_event.wait(min(wait_seconds, 1.0))
+
+    return _WaitResult.STOP_EVENT
+
+
 def _run(
     interval: float,
     root: str | Path | None,
@@ -90,6 +132,7 @@ def _run(
     respect_existing_stop_request: bool = False,
     backend_factory: Callable[[], ProcessIoBackend] = default_backend,
     stop_event: threading.Event | None = None,
+    wait_for_interval: Callable[..., _WaitResult] = _wait_for_reporting_interval,
 ) -> int:
     ensure_runtime_dirs(root)
     if not respect_existing_stop_request:
@@ -104,12 +147,20 @@ def _run(
         with _shutdown_signals(active_stop_event):
             sampler.sample()
             while not active_stop_event.is_set():
-                if stop_requested(root):
-                    clear_stop_request(root)
+                wait_result = wait_for_interval(
+                    interval=interval,
+                    root=root,
+                    stop_event=active_stop_event,
+                    started_monotonic=started,
+                    duration_seconds=duration_seconds,
+                )
+                if wait_result == _WaitResult.STOP_FILE:
                     print("shutdown requested by stop file", file=sys.stderr, flush=True)
                     active_stop_event.set()
                     break
-                if duration_seconds is not None and time.monotonic() - started >= duration_seconds:
+                if wait_result == _WaitResult.STOP_EVENT:
+                    break
+                if wait_result == _WaitResult.DURATION_ELAPSED:
                     print("duration limit reached; stopping", file=sys.stderr, flush=True)
                     break
 
@@ -135,26 +186,6 @@ def _run(
                 if max_samples is not None and emitted_samples >= max_samples:
                     print("sample limit reached; stopping", file=sys.stderr, flush=True)
                     break
-                if max_samples is not None:
-                    continue
-
-                wait_started = time.monotonic()
-                while not active_stop_event.is_set():
-                    remaining_interval = interval - (time.monotonic() - wait_started)
-                    remaining_duration = (
-                        duration_seconds - (time.monotonic() - started) if duration_seconds is not None else None
-                    )
-                    wait_seconds = remaining_interval
-                    if remaining_duration is not None:
-                        wait_seconds = min(wait_seconds, remaining_duration)
-                    if wait_seconds <= 0:
-                        break
-                    active_stop_event.wait(min(wait_seconds, 1.0))
-                    if stop_requested(root):
-                        clear_stop_request(root)
-                        print("shutdown requested by stop file", file=sys.stderr, flush=True)
-                        active_stop_event.set()
-                        break
             if active_stop_event.is_set():
                 print("run stopped cleanly", file=sys.stderr, flush=True)
             return 0
