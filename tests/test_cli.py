@@ -1,8 +1,29 @@
 from __future__ import annotations
 
+import threading
+
 import pytest
 
-from process_disk_write_watcher.cli import build_parser
+from process_disk_write_watcher.backends.fake import FakeBackend
+from process_disk_write_watcher.cli import _run, _stop, build_parser
+from process_disk_write_watcher.runtime import stop_request_path
+
+
+def _fake_backend(sample_count: int = 4) -> FakeBackend:
+    return FakeBackend.from_rows(
+        [
+            [
+                {
+                    "timestamp": index,
+                    "pid": 10,
+                    "create_time": 100.0,
+                    "process_name": "writer",
+                    "write_bytes_total": index * 10,
+                }
+            ]
+            for index in range(sample_count)
+        ]
+    )
 
 
 def test_cli_accepts_root_before_command() -> None:
@@ -28,3 +49,113 @@ def test_cli_run_interval_accepts_minimum() -> None:
     args = build_parser().parse_args(["run", "--interval", "60"])
 
     assert args.interval == 60.0
+
+
+def test_cli_run_max_samples_is_parsed() -> None:
+    args = build_parser().parse_args(["run", "--max-samples", "2"])
+
+    assert args.max_samples == 2
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "abc"])
+def test_cli_run_max_samples_rejects_invalid_values(value: str) -> None:
+    with pytest.raises(SystemExit):
+        build_parser().parse_args(["run", "--max-samples", value])
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "abc"])
+def test_cli_run_duration_seconds_rejects_invalid_values(value: str) -> None:
+    with pytest.raises(SystemExit):
+        build_parser().parse_args(["run", "--duration-seconds", value])
+
+
+def test_run_max_samples_exits_without_ctrl_c(tmp_path, capsys) -> None:
+    result = _run(
+        60,
+        tmp_path,
+        max_samples=2,
+        backend_factory=lambda: _fake_backend(),
+    )
+
+    output = capsys.readouterr()
+    assert result == 0
+    assert output.out.count('"top_write_apps"') == 2
+    assert "sample limit reached" in output.err
+
+
+def test_stop_command_creates_stop_request_under_root(tmp_path, capsys) -> None:
+    result = _stop(str(tmp_path))
+
+    output = capsys.readouterr()
+    expected = tmp_path / "state" / "stop.request"
+    assert result == 0
+    assert expected.is_file()
+    assert str(expected) in output.out
+
+
+def test_run_consumes_existing_stop_request_and_exits(tmp_path, capsys) -> None:
+    path = stop_request_path(tmp_path)
+    path.parent.mkdir(parents=True)
+    path.write_text("stop\n", encoding="utf-8")
+
+    result = _run(
+        60,
+        tmp_path,
+        respect_existing_stop_request=True,
+        backend_factory=lambda: _fake_backend(),
+    )
+
+    output = capsys.readouterr()
+    assert result == 0
+    assert not path.exists()
+    assert "shutdown requested by stop file" in output.err
+
+
+def test_run_clears_stale_stop_request_by_default(tmp_path) -> None:
+    path = stop_request_path(tmp_path)
+    path.parent.mkdir(parents=True)
+    path.write_text("stop\n", encoding="utf-8")
+
+    result = _run(60, tmp_path, max_samples=1, backend_factory=lambda: _fake_backend())
+
+    assert result == 0
+    assert not path.exists()
+
+
+def test_run_writes_runtime_files_only_under_explicit_root(tmp_path, monkeypatch) -> None:
+    explicit_root = tmp_path / "root"
+    arbitrary_cwd = tmp_path / "cwd"
+    explicit_root.mkdir()
+    arbitrary_cwd.mkdir()
+    monkeypatch.chdir(arbitrary_cwd)
+
+    result = _run(60, explicit_root, max_samples=1, backend_factory=lambda: _fake_backend())
+
+    assert result == 0
+    assert (explicit_root / "state").is_dir()
+    assert (explicit_root / "logs").is_dir()
+    assert (explicit_root / "exports").is_dir()
+    assert not (arbitrary_cwd / "state").exists()
+
+
+def test_run_handles_keyboard_interrupt(capsys, tmp_path) -> None:
+    class InterruptBackend(FakeBackend):
+        def sample(self):
+            raise KeyboardInterrupt
+
+    result = _run(60, tmp_path, backend_factory=InterruptBackend)
+
+    output = capsys.readouterr()
+    assert result == 0
+    assert "keyboard interrupt" in output.err
+
+
+def test_run_honors_external_stop_event(capsys, tmp_path) -> None:
+    stop_event = threading.Event()
+    stop_event.set()
+
+    result = _run(60, tmp_path, backend_factory=lambda: _fake_backend(), stop_event=stop_event)
+
+    output = capsys.readouterr()
+    assert result == 0
+    assert "run stopped cleanly" in output.err
