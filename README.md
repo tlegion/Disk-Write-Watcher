@@ -1,0 +1,47 @@
+# Disk Write Watcher
+
+Disk Write Watcher is a Mac-first, cross-platform Python foundation for a low-overhead process-level disk write monitor. It samples cumulative per-process I/O counters, converts them to deltas in shared core logic, aggregates process activity by app, and evaluates basic write-volume alerts.
+
+This round intentionally avoids a GUI, ETW, `fs_usage` tracing, databases, and heavyweight packaging. Runtime state, logs, and exports default to project-local directories: `state/`, `logs/`, and `exports/`.
+
+## Current State
+
+- macOS has the first real backend, using `ctypes` calls into `libproc` where available.
+- Windows has an import-safe backend boundary designed around `psutil.Process(pid).io_counters()`.
+- Shared data models, gap handling, aggregation, alert rules, path handling, and Codex log churn sampling are platform-neutral.
+- Permission-denied or inaccessible processes are counted as skipped and do not fail a sample.
+
+## Install
+
+```bash
+python -m venv .venv
+source .venv/bin/activate
+python -m pip install -e ".[dev]"
+```
+
+`psutil` is optional for this foundation:
+
+```bash
+python -m pip install -e ".[dev,psutil]"
+```
+
+## Test
+
+```bash
+python -m compileall src tests
+python -m pytest
+```
+
+## CLI
+
+```bash
+python -m process_disk_write_watcher sample-once
+python -m process_disk_write_watcher run --interval 300
+python -m process_disk_write_watcher codex-churn-once
+```
+
+`sample-once` prints a structured process snapshot summary. `run` performs repeated samples and reports process/app deltas. `codex-churn-once` samples Codex SQLite log file sizes only; it does not read file contents.
+
+## Windows Boundary
+
+The Windows backend is present and import-safe on macOS. Its real collection path is designed to use `psutil` on Windows, especially `Process.io_counters()` for cumulative read/write bytes. Windows smoke testing is intentionally deferred until a Windows host is available.
