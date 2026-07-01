@@ -193,7 +193,11 @@ def _run(
                     append_jsonl(paths["alerts"], asdict(alert))
                 alert_count_since_summary += len(alerts)
                 top_write_apps = sorted(observations, key=lambda item: item.write_delta, reverse=True)[:10]
-                top_rolling_apps = sorted(observations, key=lambda item: item.rolling_total_bytes, reverse=True)[:10]
+                top_rolling_apps = sorted(
+                    rolling_window.totals(snapshot.timestamp),
+                    key=lambda item: item.rolling_total_bytes,
+                    reverse=True,
+                )[:10]
                 print(
                     json.dumps(
                         {

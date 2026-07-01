@@ -28,6 +28,10 @@ def _fake_backend(sample_count: int = 4) -> FakeBackend:
     )
 
 
+def _fake_backend_from_rows(rows_by_snapshot) -> FakeBackend:
+    return FakeBackend.from_rows(rows_by_snapshot)
+
+
 def test_cli_accepts_root_before_command() -> None:
     args = build_parser().parse_args(["--root", ".", "sample-once"])
 
@@ -277,6 +281,108 @@ def test_summary_jsonl_writes_only_when_summary_interval_elapses(tmp_path) -> No
     record = json.loads(lines[0])
     assert len(record["top_apps_by_write_delta"]) <= 10
     assert len(record["top_apps_by_rolling_total_bytes"]) <= 10
+
+
+def test_summary_rolling_top_includes_app_not_in_current_sample(tmp_path) -> None:
+    clock = {"now": 0.0}
+
+    def fake_wait(**_kwargs) -> _WaitResult:
+        clock["now"] += 60.0
+        return _WaitResult.INTERVAL_ELAPSED
+
+    backend = _fake_backend_from_rows(
+        [
+            [
+                {
+                    "timestamp": 0,
+                    "pid": 1,
+                    "create_time": 1.0,
+                    "process_name": "Gone",
+                    "executable_path": "/Applications/Gone.app/Contents/MacOS/Gone",
+                    "write_bytes_total": 0,
+                }
+            ],
+            [
+                {
+                    "timestamp": 60,
+                    "pid": 1,
+                    "create_time": 1.0,
+                    "process_name": "Gone",
+                    "executable_path": "/Applications/Gone.app/Contents/MacOS/Gone",
+                    "write_bytes_total": 1_000,
+                }
+            ],
+            [
+                {
+                    "timestamp": 120,
+                    "pid": 2,
+                    "create_time": 2.0,
+                    "process_name": "Current",
+                    "executable_path": "/usr/bin/current",
+                    "write_bytes_total": 10,
+                }
+            ],
+        ]
+    )
+
+    result = _run(
+        60,
+        tmp_path,
+        max_samples=2,
+        backend_factory=lambda: backend,
+        wait_for_interval=fake_wait,
+        now=lambda: clock["now"],
+        stage1_config=Stage1Config(sample_interval_seconds=60, summary_interval_seconds=120),
+    )
+
+    record = json.loads((tmp_path / "logs" / "summary.jsonl").read_text(encoding="utf-8").splitlines()[0])
+    rolling_names = [item["display_name"] for item in record["top_apps_by_rolling_total_bytes"]]
+    current_names = [item["display_name"] for item in record["top_apps_by_write_delta"]]
+    assert result == 0
+    assert "Gone" in rolling_names
+    assert "Gone" not in current_names
+
+
+def test_summary_rolling_top_is_capped_to_10(tmp_path) -> None:
+    clock = {"now": 0.0}
+
+    def fake_wait(**_kwargs) -> _WaitResult:
+        clock["now"] += 60.0
+        return _WaitResult.INTERVAL_ELAPSED
+
+    baseline = [
+        {
+            "timestamp": 0,
+            "pid": pid,
+            "create_time": float(pid),
+            "process_name": f"App {pid}",
+            "executable_path": f"/usr/bin/app-{pid}",
+            "write_bytes_total": 0,
+        }
+        for pid in range(20)
+    ]
+    next_rows = [
+        {
+            **row,
+            "timestamp": 60,
+            "write_bytes_total": (row["pid"] + 1) * 100,
+        }
+        for row in baseline
+    ]
+
+    result = _run(
+        60,
+        tmp_path,
+        max_samples=1,
+        backend_factory=lambda: _fake_backend_from_rows([baseline, next_rows]),
+        wait_for_interval=fake_wait,
+        now=lambda: clock["now"],
+        stage1_config=Stage1Config(sample_interval_seconds=60, summary_interval_seconds=60),
+    )
+
+    record = json.loads((tmp_path / "logs" / "summary.jsonl").read_text(encoding="utf-8").splitlines()[0])
+    assert result == 0
+    assert len(record["top_apps_by_rolling_total_bytes"]) == 10
 
 
 def test_alert_jsonl_appends_immediately(tmp_path) -> None:
