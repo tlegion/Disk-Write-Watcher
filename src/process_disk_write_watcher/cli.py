@@ -10,8 +10,11 @@ from process_disk_write_watcher.paths import ensure_runtime_dirs
 from process_disk_write_watcher.sampler import ProcessSampler, aggregate_by_app
 
 
-def _sample_once() -> int:
-    ensure_runtime_dirs()
+MIN_RUN_INTERVAL_SECONDS = 60.0
+
+
+def _sample_once(root: str | None) -> int:
+    ensure_runtime_dirs(root)
     snapshot = ProcessSampler(default_backend(), expected_interval_seconds=1).sample()
     print(
         json.dumps(
@@ -30,8 +33,8 @@ def _sample_once() -> int:
     return 0
 
 
-def _run(interval: float) -> int:
-    ensure_runtime_dirs()
+def _run(interval: float, root: str | None) -> int:
+    ensure_runtime_dirs(root)
     sampler = ProcessSampler(default_backend(), expected_interval_seconds=interval)
     sampler.sample()
     while True:
@@ -56,8 +59,8 @@ def _run(interval: float) -> int:
         )
 
 
-def _codex_churn_once() -> int:
-    ensure_runtime_dirs()
+def _codex_churn_once(root: str | None) -> int:
+    ensure_runtime_dirs(root)
     samples = CodexChurnSampler().sample()
     print(
         json.dumps(
@@ -67,11 +70,11 @@ def _codex_churn_once() -> int:
                     "exists": sample.exists,
                     "size_bytes": sample.size_bytes,
                     "size_delta": sample.size_delta,
-                    "observed_positive_growth": sample.observed_positive_growth,
-                    "observed_shrink_or_truncate": sample.observed_shrink_or_truncate,
-                    "net_change": sample.net_change,
+                    "observed_growth_total_bytes": sample.observed_growth_total_bytes,
+                    "observed_shrink_total_bytes": sample.observed_shrink_total_bytes,
+                    "net_change_bytes": sample.net_change_bytes,
                     "mtime": sample.mtime,
-                    "same_size_mtime_changed": sample.same_size_mtime_changed,
+                    "same_size_mtime_change_count": sample.same_size_mtime_change_count,
                 }
                 for sample in samples
             ],
@@ -82,12 +85,27 @@ def _codex_churn_once() -> int:
     return 0
 
 
+def _run_interval(value: str) -> float:
+    try:
+        interval = float(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("interval must be a number of seconds") from exc
+    if interval <= 0:
+        raise argparse.ArgumentTypeError("interval must be positive")
+    if interval < MIN_RUN_INTERVAL_SECONDS:
+        raise argparse.ArgumentTypeError(
+            f"normal mode interval must be at least {MIN_RUN_INTERVAL_SECONDS:g} seconds"
+        )
+    return interval
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="process_disk_write_watcher")
+    parser.add_argument("--root", help="Project root for runtime state, logs, and exports.")
     subparsers = parser.add_subparsers(dest="command", required=True)
     subparsers.add_parser("sample-once")
     run = subparsers.add_parser("run")
-    run.add_argument("--interval", type=float, default=300.0)
+    run.add_argument("--interval", type=_run_interval, default=300.0)
     subparsers.add_parser("codex-churn-once")
     return parser
 
@@ -95,9 +113,9 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if args.command == "sample-once":
-        return _sample_once()
+        return _sample_once(args.root)
     if args.command == "run":
-        return _run(args.interval)
+        return _run(args.interval, args.root)
     if args.command == "codex-churn-once":
-        return _codex_churn_once()
+        return _codex_churn_once(args.root)
     raise ValueError(f"Unknown command: {args.command}")

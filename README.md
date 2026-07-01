@@ -19,7 +19,7 @@ source .venv/bin/activate
 python -m pip install -e ".[dev]"
 ```
 
-`psutil` is optional for this foundation:
+On Windows, `psutil` is installed automatically by the package metadata. On macOS, installation stays lightweight and does not install `psutil` unless you ask for the optional extra:
 
 ```bash
 python -m pip install -e ".[dev,psutil]"
@@ -35,12 +35,14 @@ python -m pytest
 ## CLI
 
 ```bash
-python -m process_disk_write_watcher sample-once
-python -m process_disk_write_watcher run --interval 300
-python -m process_disk_write_watcher codex-churn-once
+python -m process_disk_write_watcher --root . sample-once
+python -m process_disk_write_watcher --root . run --interval 300
+python -m process_disk_write_watcher --root . codex-churn-once
 ```
 
-`sample-once` prints a structured process snapshot summary. `run` performs repeated samples and reports process/app deltas. `codex-churn-once` samples Codex SQLite log file sizes only; it does not read file contents.
+`--root` controls where `state/`, `logs/`, and `exports/` are created. If omitted, the tool walks upward from the package/current location to find `pyproject.toml`. `run --interval` defaults to 300 seconds and must be at least 60 seconds in normal mode.
+
+`sample-once` prints a structured process snapshot summary. `run` performs repeated samples and reports process/app deltas. `codex-churn-once` samples Codex SQLite log file sizes and mtimes only; it does not read file contents.
 
 ## Windows Boundary
 

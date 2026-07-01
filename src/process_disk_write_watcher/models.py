@@ -90,8 +90,8 @@ class CodexFileSample:
     timestamp: float
     size_bytes: int = 0
     size_delta: int = 0
-    observed_positive_growth: bool = False
-    observed_shrink_or_truncate: bool = False
-    net_change: int = 0
+    observed_growth_total_bytes: int = 0
+    observed_shrink_total_bytes: int = 0
+    net_change_bytes: int = 0
     mtime: float | None = None
-    same_size_mtime_changed: bool = False
+    same_size_mtime_change_count: int = 0

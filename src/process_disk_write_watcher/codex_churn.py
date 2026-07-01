@@ -36,32 +36,37 @@ class CodexChurnSampler:
                 mtime = float(stat.st_mtime)
                 previous_size = previous.size_bytes if previous else size
                 size_delta = size - previous_size
-                previous_net = previous.net_change if previous else 0
+                previous_growth = previous.observed_growth_total_bytes if previous else 0
+                previous_shrink = previous.observed_shrink_total_bytes if previous else 0
+                previous_mtime_changes = previous.same_size_mtime_change_count if previous else 0
+                same_size_mtime_changed = bool(
+                    previous
+                    and previous.exists
+                    and previous.size_bytes == size
+                    and previous.mtime is not None
+                    and previous.mtime != mtime
+                )
                 sample = CodexFileSample(
                     path=path,
                     exists=True,
                     timestamp=timestamp,
                     size_bytes=size,
                     size_delta=size_delta,
-                    observed_positive_growth=size_delta > 0,
-                    observed_shrink_or_truncate=size_delta < 0,
-                    net_change=previous_net + size_delta,
+                    observed_growth_total_bytes=previous_growth + max(size_delta, 0),
+                    observed_shrink_total_bytes=previous_shrink + abs(min(size_delta, 0)),
+                    net_change_bytes=(previous.net_change_bytes if previous else 0) + size_delta,
                     mtime=mtime,
-                    same_size_mtime_changed=bool(
-                        previous
-                        and previous.exists
-                        and previous.size_bytes == size
-                        and previous.mtime is not None
-                        and previous.mtime != mtime
-                    ),
+                    same_size_mtime_change_count=previous_mtime_changes + int(same_size_mtime_changed),
                 )
             else:
                 sample = CodexFileSample(
                     path=path,
                     exists=False,
                     timestamp=timestamp,
-                    observed_shrink_or_truncate=bool(previous and previous.exists),
-                    net_change=previous.net_change if previous else 0,
+                    observed_growth_total_bytes=previous.observed_growth_total_bytes if previous else 0,
+                    observed_shrink_total_bytes=previous.observed_shrink_total_bytes if previous else 0,
+                    net_change_bytes=previous.net_change_bytes if previous else 0,
+                    same_size_mtime_change_count=previous.same_size_mtime_change_count if previous else 0,
                 )
             samples.append(sample)
             self._previous[path] = sample
