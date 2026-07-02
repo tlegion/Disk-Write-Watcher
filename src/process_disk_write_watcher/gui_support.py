@@ -231,6 +231,73 @@ def parse_interval_label(value: str) -> int:
     return int("".join(digits))
 
 
+def alert_key(record: dict[str, Any]) -> str:
+    dedicated_id = record.get("alert_id") or record.get("id")
+    if dedicated_id:
+        return f"id:{dedicated_id}"
+    parts = [
+        record.get("timestamp"),
+        record.get("alert_type"),
+        record.get("app_key") or record.get("display_name"),
+        record.get("observed_value"),
+        record.get("threshold"),
+    ]
+    return json.dumps(parts, sort_keys=True, ensure_ascii=False, default=str)
+
+
+def _alert_value(record: dict[str, Any], key: str) -> Any:
+    value = record.get(key)
+    if value not in (None, ""):
+        return value
+    metadata = record.get("metadata")
+    if not isinstance(metadata, dict):
+        return "-"
+    prefix = "observed_" if key == "observed_value" else "threshold_"
+    for metadata_key in sorted(metadata):
+        if metadata_key.startswith(prefix):
+            return metadata[metadata_key]
+    return "-"
+
+
+def format_alert_popup(records: list[dict[str, Any]], language: str) -> tuple[str, str]:
+    if language == "en":
+        title = "Disk Write Alert"
+        intro = f"Detected {len(records)} new disk write alerts:"
+        outro = "Open the Alerts tab for details."
+    else:
+        title = "磁盘写入报警"
+        intro = f"检测到 {len(records)} 条新的磁盘写入报警："
+        outro = "请查看“报警”标签页获取详情。"
+
+    lines = [intro]
+    for record in records[:5]:
+        app = record.get("display_name") or record.get("app_key") or "-"
+        alert_type = record.get("alert_type") or "-"
+        observed = _alert_value(record, "observed_value")
+        threshold = _alert_value(record, "threshold")
+        lines.append(f"- {app}: {alert_type} observed={observed} threshold={threshold}")
+    if len(records) > 5:
+        lines.append(f"... +{len(records) - 5}")
+    lines.append(outro)
+    return title, "\n".join(lines)
+
+
+def new_alert_rows_for_popup(
+    records: list[dict[str, Any]],
+    shown_alert_keys: set[str],
+    *,
+    suppress_existing: bool,
+) -> list[dict[str, Any]]:
+    keyed_records = [(alert_key(record), record) for record in records]
+    if suppress_existing:
+        shown_alert_keys.update(key for key, _record in keyed_records)
+        return []
+
+    new_records = [record for key, record in keyed_records if key not in shown_alert_keys]
+    shown_alert_keys.update(key for key, _record in keyed_records)
+    return new_records
+
+
 def format_mib(value: Any) -> str:
     if value is None:
         return "-"

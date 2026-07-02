@@ -9,10 +9,13 @@ from process_disk_write_watcher.gui_support import (
     GuiProcessManager,
     GuiRuntimeState,
     LABELS,
+    alert_key,
     build_summary_status,
     build_monitor_command,
+    format_alert_popup,
     load_gui_view_model_for_runtime,
     load_gui_view_model,
+    new_alert_rows_for_popup,
     prune_gui_logs,
     refresh_codex_storage_diagnostic,
     save_gui_summary,
@@ -188,6 +191,82 @@ def test_gui_process_filter_matches_display_name_and_app_key(tmp_path) -> None:
 
     assert [row["display_name"] for row in by_name["process_rows"]] == ["Alpha"]
     assert [row["display_name"] for row in by_key["process_rows"]] == ["Beta"]
+
+
+def test_alert_key_is_stable_and_differentiates_records() -> None:
+    record = {
+        "timestamp": 100.0,
+        "alert_type": "rolling_total",
+        "app_key": "/apps/chrome",
+        "display_name": "Chrome",
+        "observed_value": 12,
+        "threshold": 10,
+    }
+    same = dict(record)
+    different = {**record, "threshold": 11}
+
+    assert alert_key(record) == alert_key(same)
+    assert alert_key(record) != alert_key(different)
+    assert alert_key({"alert_id": "abc", **different}) == "id:abc"
+
+
+def test_existing_alerts_on_initial_gui_load_do_not_trigger_popup() -> None:
+    shown: set[str] = set()
+    existing = [{"timestamp": 1.0, "alert_type": "rolling_total", "display_name": "Chrome"}]
+
+    new_rows = new_alert_rows_for_popup(existing, shown, suppress_existing=True)
+
+    assert new_rows == []
+    assert shown == {alert_key(existing[0])}
+
+
+def test_new_alert_after_startup_triggers_once() -> None:
+    shown: set[str] = set()
+    existing = [{"timestamp": 1.0, "alert_type": "rolling_total", "display_name": "Chrome"}]
+    new_alert = {"timestamp": 2.0, "alert_type": "sustained_rate", "display_name": "Codex"}
+
+    assert new_alert_rows_for_popup(existing, shown, suppress_existing=True) == []
+    assert new_alert_rows_for_popup(existing + [new_alert], shown, suppress_existing=False) == [new_alert]
+    assert new_alert_rows_for_popup(existing + [new_alert], shown, suppress_existing=False) == []
+
+
+def test_multiple_new_alerts_trigger_one_combined_popup_model() -> None:
+    shown: set[str] = set()
+    alerts = [
+        {"timestamp": 1.0, "alert_type": "rolling_total", "display_name": "Chrome"},
+        {"timestamp": 2.0, "alert_type": "sustained_rate", "display_name": "Codex / ChatGPT"},
+    ]
+
+    new_rows = new_alert_rows_for_popup(alerts, shown, suppress_existing=False)
+    title, body = format_alert_popup(new_rows, "en")
+
+    assert new_rows == alerts
+    assert title == "Disk Write Alert"
+    assert "Detected 2 new disk write alerts:" in body
+    assert body.count("\n- ") == 2
+    assert "Open the Alerts tab for details." in body
+
+
+def test_alert_popup_text_works_in_zh_and_en() -> None:
+    records = [
+        {
+            "timestamp": 1.0,
+            "alert_type": "rolling_total",
+            "display_name": "Chrome",
+            "observed_value": 12,
+            "threshold": 10,
+        }
+    ]
+
+    zh_title, zh_body = format_alert_popup(records, "zh")
+    en_title, en_body = format_alert_popup(records, "en")
+
+    assert zh_title == "磁盘写入报警"
+    assert "检测到 1 条新的磁盘写入报警：" in zh_body
+    assert "请查看“报警”标签页获取详情。" in zh_body
+    assert en_title == "Disk Write Alert"
+    assert "Detected 1 new disk write alerts:" in en_body
+    assert "Open the Alerts tab for details." in en_body
 
 
 def test_language_dictionary_has_required_keys_for_zh_and_en() -> None:

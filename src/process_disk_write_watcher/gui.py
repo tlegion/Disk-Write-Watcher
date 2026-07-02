@@ -9,11 +9,13 @@ from process_disk_write_watcher.gui_support import (
     GuiMonitorConfig,
     GuiProcessManager,
     GuiRuntimeState,
+    format_alert_popup,
     format_timestamp,
     interval_label,
     labels_for,
     load_gui_view_model,
     load_gui_view_model_for_runtime,
+    new_alert_rows_for_popup,
     parse_interval_label,
     refresh_codex_storage_diagnostic,
     save_gui_summary,
@@ -57,6 +59,8 @@ class DiskWriteWatcherApp:
         self.current_snapshot: dict[str, object] = {}
         self.codex_storage_snapshot: dict[str, object] | None = None
         self._auto_refresh_after_id: str | None = None
+        self._shown_alert_keys: set[str] = set()
+        self._alert_popup_initial_load_done = False
         self.gui_started_at: float | None = None
 
         self._configure_style()
@@ -509,6 +513,20 @@ class DiskWriteWatcherApp:
         self.codex_storage_text.delete("1.0", "end")
         self.codex_storage_text.insert("1.0", str(snapshot["codex_storage_text"]))
         self.codex_storage_text.configure(state="disabled")
+        self._show_new_alert_popups(snapshot)
+
+    def _show_new_alert_popups(self, snapshot: dict[str, object]) -> None:
+        alert_rows = [row for row in snapshot.get("alert_rows", []) if isinstance(row, dict)]
+        new_alerts = new_alert_rows_for_popup(
+            alert_rows,
+            self._shown_alert_keys,
+            suppress_existing=not self._alert_popup_initial_load_done,
+        )
+        self._alert_popup_initial_load_done = True
+        if not new_alerts:
+            return
+        title, body = format_alert_popup(new_alerts, self.language_code)
+        messagebox.showwarning(title, body)
 
     def _replace_rows(self, tree: ttk.Treeview, rows: list[tuple[object, ...]]) -> None:
         for item in tree.get_children():
