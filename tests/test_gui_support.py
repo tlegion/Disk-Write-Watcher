@@ -7,7 +7,11 @@ import sys
 from process_disk_write_watcher.gui_support import (
     GuiMonitorConfig,
     GuiProcessManager,
+    GuiRuntimeState,
+    LABELS,
+    build_summary_status,
     build_monitor_command,
+    load_gui_view_model_for_runtime,
     load_gui_view_model,
     prune_gui_logs,
     save_gui_summary,
@@ -53,6 +57,53 @@ def test_gui_view_model_from_empty_logs_does_not_create_runtime_dirs(tmp_path) -
     assert not (tmp_path / "state").exists()
     assert not (tmp_path / "logs").exists()
     assert not (tmp_path / "exports").exists()
+
+
+def test_latest_summary_older_than_started_at_is_marked_stale(tmp_path) -> None:
+    _write_jsonl(tmp_path / "logs" / "summary.jsonl", [{"timestamp": 100.0}])
+
+    snapshot = load_gui_view_model_for_runtime(
+        tmp_path,
+        language="en",
+        runtime_state=GuiRuntimeState(process_alive=True, started_at=200.0, summary_every=300),
+        now=220.0,
+    )
+
+    assert snapshot["latest_summary_is_stale"] is True
+    assert snapshot["waiting_for_first_summary"] is True
+    assert "old record" in snapshot["latest_summary_text"]
+    assert "waiting for new summary" in snapshot["latest_summary_text"]
+
+
+def test_waiting_for_first_summary_status_text_when_no_summary_exists(tmp_path) -> None:
+    status = build_summary_status(
+        latest_summary_timestamp=None,
+        runtime_state=GuiRuntimeState(process_alive=True, started_at=100.0, summary_every=300),
+        language="zh",
+        now=120.0,
+    )
+
+    assert status["waiting_for_first_summary"] is True
+    assert status["latest_summary_text"] == "等待首次摘要"
+
+
+def test_next_summary_countdown_uses_started_or_latest_summary_reference() -> None:
+    waiting = build_summary_status(
+        latest_summary_timestamp=50.0,
+        runtime_state=GuiRuntimeState(process_alive=True, started_at=100.0, summary_every=300),
+        language="en",
+        now=130.0,
+    )
+    after_fresh_summary = build_summary_status(
+        latest_summary_timestamp=150.0,
+        runtime_state=GuiRuntimeState(process_alive=True, started_at=100.0, summary_every=300),
+        language="en",
+        now=180.0,
+    )
+
+    assert waiting["next_summary_seconds"] == 270
+    assert waiting["next_summary_text"] == "in ~270s"
+    assert after_fresh_summary["next_summary_seconds"] == 270
 
 
 def test_gui_view_model_from_logs_returns_cards_and_rows(tmp_path) -> None:
@@ -136,6 +187,72 @@ def test_gui_process_filter_matches_display_name_and_app_key(tmp_path) -> None:
 
     assert [row["display_name"] for row in by_name["process_rows"]] == ["Alpha"]
     assert [row["display_name"] for row in by_key["process_rows"]] == ["Beta"]
+
+
+def test_language_dictionary_has_required_keys_for_zh_and_en() -> None:
+    required = {
+        "title",
+        "status",
+        "idle",
+        "running",
+        "stopping",
+        "error",
+        "start",
+        "stop",
+        "refresh",
+        "save_summary",
+        "latest_summary",
+        "next_summary",
+        "process_monitor",
+        "codex_diagnostics",
+        "auto_refresh",
+        "filter",
+        "sample_interval",
+        "summary_interval",
+        "refresh_interval",
+        "process_ranking",
+        "raw_summary",
+        "app_process",
+        "window_write",
+        "write_rate",
+        "total_24h",
+        "pid",
+    }
+
+    for language in ("zh", "en"):
+        assert required <= LABELS[language].keys()
+
+
+def test_zh_view_model_labels_do_not_leave_primary_ui_in_english(tmp_path) -> None:
+    snapshot = load_gui_view_model_for_runtime(tmp_path, language="zh")
+    labels = snapshot["labels"]
+
+    assert labels["filter"] == "筛选应用/进程"
+    assert labels["sample_interval"] == "采样间隔"
+    assert labels["summary_interval"] == "摘要间隔"
+    assert labels["auto_refresh"] == "自动刷新"
+    assert snapshot["process_table_columns"] == ["应用/进程", "窗口写入", "写速", "24小时累计", "PID"]
+
+
+def test_process_table_model_excludes_app_key_from_primary_columns_but_keeps_raw_data(tmp_path) -> None:
+    _write_jsonl(
+        tmp_path / "logs" / "summary.jsonl",
+        [
+            {
+                "timestamp": 100.0,
+                "top_apps_by_write_delta": [
+                    {"display_name": "Alpha", "app_key": "/apps/alpha", "write_delta_mib": 2.0}
+                ],
+            }
+        ],
+    )
+
+    snapshot = load_gui_view_model_for_runtime(tmp_path, language="en")
+
+    assert "App Key" not in snapshot["process_table_columns"]
+    assert "app_key" in snapshot["process_rows"][0]
+    raw_text = snapshot["raw_summary_text"]
+    assert "/apps/alpha" in raw_text
 
 
 def test_subprocess_command_construction_uses_module_root_and_intervals(tmp_path) -> None:

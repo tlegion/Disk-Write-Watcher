@@ -8,8 +8,13 @@ from tkinter import messagebox, ttk
 from process_disk_write_watcher.gui_support import (
     GuiMonitorConfig,
     GuiProcessManager,
+    GuiRuntimeState,
     format_timestamp,
+    interval_label,
+    labels_for,
     load_gui_view_model,
+    load_gui_view_model_for_runtime,
+    parse_interval_label,
     save_gui_summary,
 )
 from process_disk_write_watcher.paths import project_root
@@ -19,6 +24,8 @@ STATUS_IDLE = "未运行"
 STATUS_RUNNING = "运行中"
 STATUS_STOPPING = "停止中"
 STATUS_ERROR = "错误"
+LANGUAGE_DISPLAY = {"中文": "zh", "English": "en"}
+LANGUAGE_NAME = {value: key for key, value in LANGUAGE_DISPLAY.items()}
 
 
 class DiskWriteWatcherApp:
@@ -26,125 +33,233 @@ class DiskWriteWatcherApp:
         self.project_root = project_root(root)
         self.manager = GuiProcessManager(self.project_root)
         self.window = tk.Tk()
-        self.window.title("硬盘读写监控")
-        self.window.geometry("1120x760")
-        self.window.minsize(940, 620)
+        self.window.geometry("1180x800")
+        self.window.minsize(1000, 660)
 
+        self.language = tk.StringVar(value="中文")
         self.runtime_status = tk.StringVar(value=STATUS_IDLE)
         self.started_at = tk.StringVar(value="")
-        self.last_sample = tk.StringVar(value="")
+        self.latest_summary = tk.StringVar(value="")
+        self.next_summary = tk.StringVar(value="")
+        self.process_state = tk.StringVar(value="")
+        self.codex_state = tk.StringVar(value="")
         self.filter_text = tk.StringVar(value="")
-        self.sample_interval = tk.StringVar(value="60")
-        self.summary_interval = tk.StringVar(value="300")
+        self.sample_interval = tk.StringVar(value="")
+        self.summary_interval = tk.StringVar(value="")
         self.process_enabled = tk.BooleanVar(value=True)
         self.codex_enabled = tk.BooleanVar(value=True)
         self.auto_refresh = tk.BooleanVar(value=True)
-        self.auto_refresh_interval = tk.StringVar(value="15")
-        self.card_vars: dict[str, tuple[tk.StringVar, tk.StringVar]] = {}
+        self.auto_refresh_interval = tk.StringVar(value="")
+        self.card_vars: dict[str, tuple[tk.StringVar, tk.StringVar, tk.StringVar]] = {}
+        self.text_widgets: dict[str, object] = {}
+        self.notebook_tabs: dict[str, tk.Widget] = {}
         self.current_snapshot: dict[str, object] = {}
         self._auto_refresh_after_id: str | None = None
+        self.gui_started_at: float | None = None
 
+        self._configure_style()
+        self._set_interval_labels()
         self._build_ui()
+        self._apply_language()
         self.refresh()
         self._schedule_auto_refresh()
+
+    @property
+    def language_code(self) -> str:
+        return LANGUAGE_DISPLAY.get(self.language.get(), "zh")
+
+    @property
+    def labels(self) -> dict[str, str]:
+        return labels_for(self.language_code)
+
+    def _t(self, key: str) -> str:
+        return self.labels[key]
+
+    def _configure_style(self) -> None:
+        self.window.configure(bg="#eef1f5")
+        style = ttk.Style()
+        style.configure("App.TFrame", background="#eef1f5")
+        style.configure("Section.TFrame", background="#ffffff", relief="flat")
+        style.configure("Header.TLabel", background="#ffffff", foreground="#111827", font=("TkDefaultFont", 24, "bold"))
+        style.configure("Label.TLabel", background="#ffffff", foreground="#4b5563")
+        style.configure("Value.TLabel", background="#ffffff", foreground="#111827", font=("TkDefaultFont", 11, "bold"))
+        style.configure("CardTitle.TLabel", background="#ffffff", foreground="#6b7280", font=("TkDefaultFont", 10, "bold"))
+        style.configure("CardName.TLabel", background="#ffffff", foreground="#374151", font=("TkDefaultFont", 11))
+        style.configure("CardValue.TLabel", background="#ffffff", foreground="#111827", font=("TkDefaultFont", 18, "bold"))
+        style.configure("CardHint.TLabel", background="#ffffff", foreground="#6b7280", font=("TkDefaultFont", 9))
+        style.configure("Treeview", rowheight=24)
+        style.configure("Treeview.Heading", font=("TkDefaultFont", 10, "bold"))
+
+    def _set_interval_labels(self) -> None:
+        language = self.language_code
+        sample = parse_interval_label(self.sample_interval.get()) if self.sample_interval.get() else 60
+        summary = parse_interval_label(self.summary_interval.get()) if self.summary_interval.get() else 300
+        refresh = parse_interval_label(self.auto_refresh_interval.get()) if self.auto_refresh_interval.get() else 15
+        self.sample_interval.set(interval_label(sample, language, test=(sample == 60)))
+        self.summary_interval.set(interval_label(summary, language))
+        self.auto_refresh_interval.set(interval_label(refresh, language))
+
+    def _runtime_state(self) -> GuiRuntimeState:
+        alive = set(self.manager.alive_kinds())
+        return GuiRuntimeState(
+            process_alive="process" in alive,
+            codex_alive="codex" in alive,
+            started_at=self.gui_started_at if alive else None,
+            summary_every=parse_interval_label(self.summary_interval.get()),
+        )
 
     def _build_ui(self) -> None:
         self.window.columnconfigure(0, weight=1)
         self.window.rowconfigure(3, weight=1)
 
-        header = ttk.Frame(self.window, padding=14)
+        header = ttk.Frame(self.window, padding=18, style="Section.TFrame")
         header.grid(row=0, column=0, sticky="ew")
         header.columnconfigure(1, weight=1)
-        ttk.Label(header, text="硬盘读写监控", font=("TkDefaultFont", 20, "bold")).grid(row=0, column=0, sticky="w")
-        status_line = ttk.Frame(header)
-        status_line.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(8, 0))
-        ttk.Label(status_line, text="状态:").pack(side="left")
-        ttk.Label(status_line, textvariable=self.runtime_status).pack(side="left", padx=(4, 16))
-        ttk.Label(status_line, text="Started at:").pack(side="left")
-        ttk.Label(status_line, textvariable=self.started_at).pack(side="left", padx=(4, 16))
-        ttk.Label(status_line, text="Last sample:").pack(side="left")
-        ttk.Label(status_line, textvariable=self.last_sample).pack(side="left", padx=(4, 0))
+        header.grid_configure(padx=16, pady=(16, 8))
+        title = ttk.Label(header, style="Header.TLabel")
+        title.grid(row=0, column=0, sticky="w")
+        self.text_widgets["title"] = title
 
-        buttons = ttk.Frame(header)
+        buttons = ttk.Frame(header, style="Section.TFrame")
         buttons.grid(row=0, column=1, sticky="e")
-        ttk.Button(buttons, text="启动监控", command=self.start_monitor).pack(side="left", padx=4)
-        ttk.Button(buttons, text="停止", command=self.stop_monitor).pack(side="left", padx=4)
-        ttk.Button(buttons, text="刷新", command=self.refresh).pack(side="left", padx=4)
-        ttk.Button(buttons, text="保存当前摘要", command=self.save_summary).pack(side="left", padx=4)
+        for key, command in (
+            ("start", self.start_monitor),
+            ("stop", self.stop_monitor),
+            ("refresh", self.refresh),
+            ("save_summary", self.save_summary),
+        ):
+            button = ttk.Button(buttons, command=command)
+            button.pack(side="left", padx=(6, 0))
+            self.text_widgets[key] = button
 
-        cards = ttk.Frame(self.window, padding=(14, 2, 14, 8))
+        status_grid = ttk.Frame(header, style="Section.TFrame")
+        status_grid.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(14, 0))
+        for column in range(5):
+            status_grid.columnconfigure(column, weight=1)
+        status_defs = [
+            ("status", self.runtime_status),
+            ("started_at", self.started_at),
+            ("latest_summary", self.latest_summary),
+            ("next_summary", self.next_summary),
+        ]
+        for column, (key, variable) in enumerate(status_defs):
+            box = ttk.Frame(status_grid, padding=(0, 0, 18, 0), style="Section.TFrame")
+            box.grid(row=0, column=column, sticky="ew")
+            label = ttk.Label(box, style="Label.TLabel")
+            label.pack(anchor="w")
+            ttk.Label(box, textvariable=variable, style="Value.TLabel").pack(anchor="w", pady=(3, 0))
+            self.text_widgets[f"{key}_label"] = label
+        runtime_box = ttk.Frame(status_grid, padding=(0, 0, 18, 0), style="Section.TFrame")
+        runtime_box.grid(row=0, column=4, sticky="ew")
+        ttk.Label(runtime_box, textvariable=self.process_state, style="Value.TLabel").pack(anchor="w")
+        ttk.Label(runtime_box, textvariable=self.codex_state, style="Value.TLabel").pack(anchor="w", pady=(4, 0))
+
+        cards = ttk.Frame(self.window, padding=(16, 8, 16, 8), style="App.TFrame")
         cards.grid(row=1, column=0, sticky="ew")
         for column in range(4):
             cards.columnconfigure(column, weight=1, uniform="cards")
         card_defs = [
-            ("top_write_delta", "最近写入窗口 Top App"),
-            ("top_write_rate", "最近写速 Top App"),
-            ("top_rolling_total", "Rolling 24h Top App total"),
-            ("codex_db", "Codex DB size / churn"),
+            "top_write_delta",
+            "top_write_rate",
+            "top_rolling_total",
+            "codex_db",
         ]
-        for column, (key, title) in enumerate(card_defs):
-            frame = ttk.LabelFrame(cards, text=title, padding=10)
-            frame.grid(row=0, column=column, sticky="nsew", padx=4)
+        for column, key in enumerate(card_defs):
+            frame = ttk.Frame(cards, padding=14, style="Section.TFrame")
+            frame.grid(row=0, column=column, sticky="nsew", padx=5)
+            title_var = tk.StringVar(value="")
             name_var = tk.StringVar(value="-")
             value_var = tk.StringVar(value="-")
-            self.card_vars[key] = (name_var, value_var)
-            ttk.Label(frame, textvariable=name_var).pack(anchor="w")
-            ttk.Label(frame, textvariable=value_var, font=("TkDefaultFont", 15, "bold")).pack(anchor="w", pady=(6, 0))
+            hint_var = tk.StringVar(value="")
+            self.card_vars[key] = (name_var, value_var, hint_var)
+            ttk.Label(frame, textvariable=title_var, style="CardTitle.TLabel").pack(anchor="w")
+            ttk.Label(frame, textvariable=name_var, style="CardName.TLabel").pack(anchor="w", pady=(10, 0))
+            ttk.Label(frame, textvariable=value_var, style="CardValue.TLabel").pack(anchor="w", pady=(4, 0))
+            ttk.Label(frame, textvariable=hint_var, style="CardHint.TLabel").pack(anchor="w", pady=(8, 0))
+            self.text_widgets[f"card_{key}_title_var"] = title_var
 
-        controls = ttk.Frame(self.window, padding=(14, 4, 14, 10))
+        controls = ttk.Frame(self.window, padding=(16, 4, 16, 10), style="App.TFrame")
         controls.grid(row=2, column=0, sticky="ew")
-        controls.columnconfigure(1, weight=1)
-        ttk.Label(controls, text="Filter").grid(row=0, column=0, sticky="w")
-        filter_entry = ttk.Entry(controls, textvariable=self.filter_text)
-        filter_entry.grid(row=0, column=1, sticky="ew", padx=(6, 14))
+        for column in range(3):
+            controls.columnconfigure(column, weight=1, uniform="control_groups")
+
+        monitor_group = ttk.LabelFrame(controls, padding=10)
+        monitor_group.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
+        self.text_widgets["monitor_options_group"] = monitor_group
+        process_check = ttk.Checkbutton(monitor_group, variable=self.process_enabled)
+        process_check.grid(row=0, column=0, sticky="w", pady=3)
+        codex_check = ttk.Checkbutton(monitor_group, variable=self.codex_enabled)
+        codex_check.grid(row=1, column=0, sticky="w", pady=3)
+        self.text_widgets["process_monitor"] = process_check
+        self.text_widgets["codex_diagnostics"] = codex_check
+
+        timing_group = ttk.LabelFrame(controls, padding=10)
+        timing_group.grid(row=0, column=1, sticky="nsew", padx=8)
+        self.text_widgets["timing_group"] = timing_group
+        sample_label = ttk.Label(timing_group)
+        sample_label.grid(row=0, column=0, sticky="w", pady=3)
+        sample_combo = ttk.Combobox(timing_group, textvariable=self.sample_interval, width=14, state="readonly")
+        sample_combo.grid(row=0, column=1, sticky="w", padx=(10, 0), pady=3)
+        summary_label = ttk.Label(timing_group)
+        summary_label.grid(row=1, column=0, sticky="w", pady=3)
+        summary_combo = ttk.Combobox(timing_group, textvariable=self.summary_interval, width=14, state="readonly")
+        summary_combo.grid(row=1, column=1, sticky="w", padx=(10, 0), pady=3)
+        refresh_label = ttk.Label(timing_group)
+        refresh_label.grid(row=2, column=0, sticky="w", pady=3)
+        refresh_combo = ttk.Combobox(timing_group, textvariable=self.auto_refresh_interval, width=14, state="readonly")
+        refresh_combo.grid(row=2, column=1, sticky="w", padx=(10, 0), pady=3)
+        self.text_widgets["sample_interval_label"] = sample_label
+        self.text_widgets["summary_interval_label"] = summary_label
+        self.text_widgets["refresh_interval_label"] = refresh_label
+        self.text_widgets["sample_interval_combo"] = sample_combo
+        self.text_widgets["summary_interval_combo"] = summary_combo
+        self.text_widgets["refresh_interval_combo"] = refresh_combo
+
+        display_group = ttk.LabelFrame(controls, padding=10)
+        display_group.grid(row=0, column=2, sticky="nsew", padx=(8, 0))
+        display_group.columnconfigure(1, weight=1)
+        self.text_widgets["display_group"] = display_group
+        filter_label = ttk.Label(display_group)
+        filter_label.grid(row=0, column=0, sticky="w", pady=3)
+        filter_entry = ttk.Entry(display_group, textvariable=self.filter_text)
+        filter_entry.grid(row=0, column=1, sticky="ew", padx=(10, 0), pady=3)
         filter_entry.bind("<Return>", lambda _event: self.refresh())
-        ttk.Label(controls, text="Sample").grid(row=0, column=2, sticky="w")
-        ttk.Combobox(controls, textvariable=self.sample_interval, values=("60", "300"), width=8, state="readonly").grid(
-            row=0, column=3, padx=(6, 14)
+        language_label = ttk.Label(display_group)
+        language_label.grid(row=1, column=0, sticky="w", pady=3)
+        language_combo = ttk.Combobox(
+            display_group,
+            textvariable=self.language,
+            values=tuple(LANGUAGE_DISPLAY.keys()),
+            width=14,
+            state="readonly",
         )
-        ttk.Label(controls, text="Summary").grid(row=0, column=4, sticky="w")
-        ttk.Combobox(
-            controls,
-            textvariable=self.summary_interval,
-            values=("300", "1800"),
-            width=8,
-            state="readonly",
-        ).grid(row=0, column=5, padx=(6, 14))
-        ttk.Checkbutton(controls, text="Process monitor", variable=self.process_enabled).grid(row=1, column=0, sticky="w")
-        ttk.Checkbutton(controls, text="Codex churn", variable=self.codex_enabled).grid(row=1, column=1, sticky="w")
-        ttk.Checkbutton(
-            controls,
-            text="Auto refresh",
-            variable=self.auto_refresh,
-            command=self._schedule_auto_refresh,
-        ).grid(row=1, column=2, sticky="w")
-        ttk.Label(controls, text="Refresh").grid(row=1, column=4, sticky="e")
-        ttk.Combobox(
-            controls,
-            textvariable=self.auto_refresh_interval,
-            values=("5", "15", "60"),
-            width=8,
-            state="readonly",
-        ).grid(row=1, column=5, padx=(6, 14))
+        language_combo.grid(row=1, column=1, sticky="w", padx=(10, 0), pady=3)
+        language_combo.bind("<<ComboboxSelected>>", lambda _event: self._change_language())
+        auto_check = ttk.Checkbutton(display_group, variable=self.auto_refresh, command=self._schedule_auto_refresh)
+        auto_check.grid(row=2, column=0, columnspan=2, sticky="w", pady=3)
+        self.text_widgets["filter_label"] = filter_label
+        self.text_widgets["language_label"] = language_label
+        self.text_widgets["auto_refresh"] = auto_check
 
         notebook = ttk.Notebook(self.window)
-        notebook.grid(row=3, column=0, sticky="nsew", padx=14, pady=(0, 14))
+        notebook.grid(row=3, column=0, sticky="nsew", padx=16, pady=(0, 16))
+        self.notebook = notebook
         self.process_table = self._tree_tab(
             notebook,
-            "进程排行",
-            ("App / Process", "Window Write", "Write Rate", "Rolling Total", "PIDs", "App Key"),
+            "process_ranking",
+            ("app_process", "window_write", "write_rate", "total_24h", "pid"),
         )
         self.codex_table = self._tree_tab(
             notebook,
-            "Codex Churn",
-            ("Path", "Exists", "Size", "Delta", "Net Change", "Same-size mtime count"),
+            "codex_diagnostics",
+            ("path", "exists", "size", "delta", "net_change", "same_size_mtime_count"),
         )
         self.alerts_table = self._tree_tab(
             notebook,
-            "Alerts",
-            ("Timestamp", "Type", "App", "Observed", "Threshold", "Action"),
+            "alerts",
+            ("timestamp", "type", "app", "observed", "threshold", "action"),
         )
-        raw_frame = ttk.Frame(notebook)
+        raw_frame = ttk.Frame(notebook, style="Section.TFrame")
         raw_frame.rowconfigure(0, weight=1)
         raw_frame.columnconfigure(0, weight=1)
         self.raw_text = tk.Text(raw_frame, wrap="none", height=10)
@@ -152,81 +267,160 @@ class DiskWriteWatcherApp:
         raw_scroll = ttk.Scrollbar(raw_frame, orient="vertical", command=self.raw_text.yview)
         raw_scroll.grid(row=0, column=1, sticky="ns")
         self.raw_text.configure(yscrollcommand=raw_scroll.set)
-        notebook.add(raw_frame, text="Raw Summary")
+        notebook.add(raw_frame, text="")
+        self.notebook_tabs["raw_summary"] = raw_frame
 
-    def _tree_tab(self, notebook: ttk.Notebook, title: str, columns: tuple[str, ...]) -> ttk.Treeview:
-        frame = ttk.Frame(notebook)
+    def _tree_tab(self, notebook: ttk.Notebook, tab_key: str, columns: tuple[str, ...]) -> ttk.Treeview:
+        frame = ttk.Frame(notebook, style="Section.TFrame")
         frame.rowconfigure(0, weight=1)
         frame.columnconfigure(0, weight=1)
         tree = ttk.Treeview(frame, columns=columns, show="headings")
         for column in columns:
-            tree.heading(column, text=column)
-            tree.column(column, width=130, stretch=True)
+            tree.heading(column, text="")
+            width = 180 if column in {"app_process", "path", "action"} else 120
+            tree.column(column, width=width, stretch=True)
         tree.grid(row=0, column=0, sticky="nsew")
         scroll = ttk.Scrollbar(frame, orient="vertical", command=tree.yview)
         scroll.grid(row=0, column=1, sticky="ns")
         tree.configure(yscrollcommand=scroll.set)
-        notebook.add(frame, text=title)
+        notebook.add(frame, text="")
+        self.notebook_tabs[tab_key] = frame
         return tree
+
+    def _apply_language(self) -> None:
+        labels = self.labels
+        self.window.title(labels["title"])
+        for key in ("title", "start", "stop", "refresh", "save_summary"):
+            widget = self.text_widgets.get(key)
+            if widget is not None:
+                widget.configure(text=labels[key])  # type: ignore[attr-defined]
+        for key in ("status", "started_at", "latest_summary", "next_summary"):
+            widget = self.text_widgets.get(f"{key}_label")
+            if widget is not None:
+                widget.configure(text=labels[key])  # type: ignore[attr-defined]
+
+        group_map = {
+            "monitor_options_group": "monitor_options",
+            "timing_group": "timing",
+            "display_group": "display",
+        }
+        for widget_key, label_key in group_map.items():
+            widget = self.text_widgets.get(widget_key)
+            if widget is not None:
+                widget.configure(text=labels[label_key])  # type: ignore[attr-defined]
+
+        control_map = {
+            "process_monitor": "process_monitor",
+            "codex_diagnostics": "codex_diagnostics",
+            "auto_refresh": "auto_refresh",
+            "sample_interval_label": "sample_interval",
+            "summary_interval_label": "summary_interval",
+            "refresh_interval_label": "refresh_interval",
+            "filter_label": "filter",
+            "language_label": "language",
+        }
+        for widget_key, label_key in control_map.items():
+            widget = self.text_widgets.get(widget_key)
+            if widget is not None:
+                widget.configure(text=labels[label_key])  # type: ignore[attr-defined]
+
+        sample_combo = self.text_widgets["sample_interval_combo"]
+        summary_combo = self.text_widgets["summary_interval_combo"]
+        refresh_combo = self.text_widgets["refresh_interval_combo"]
+        sample_combo.configure(  # type: ignore[attr-defined]
+            values=(interval_label(60, self.language_code, test=True), interval_label(300, self.language_code))
+        )
+        summary_combo.configure(  # type: ignore[attr-defined]
+            values=(interval_label(60, self.language_code, test=True), interval_label(300, self.language_code), interval_label(1800, self.language_code))
+        )
+        refresh_combo.configure(  # type: ignore[attr-defined]
+            values=(interval_label(5, self.language_code), interval_label(15, self.language_code), interval_label(60, self.language_code))
+        )
+
+        for key, frame in self.notebook_tabs.items():
+            self.notebook.tab(frame, text=labels[key])
+        for tree in (self.process_table, self.codex_table, self.alerts_table):
+            for column in tree["columns"]:
+                tree.heading(column, text=labels[column])
+
+        self._set_interval_labels()
+        self.refresh()
+
+    def _change_language(self) -> None:
+        self._apply_language()
 
     def start_monitor(self) -> None:
         try:
             config = GuiMonitorConfig(
                 process_enabled=self.process_enabled.get(),
                 codex_enabled=self.codex_enabled.get(),
-                interval=int(self.sample_interval.get()),
-                summary_every=int(self.summary_interval.get()),
+                interval=parse_interval_label(self.sample_interval.get()),
+                summary_every=parse_interval_label(self.summary_interval.get()),
             )
             result = self.manager.start(config)
             self.manager.refresh_exited()
             if any(value == "started" for value in result.values()):
-                self.runtime_status.set(STATUS_RUNNING)
+                self.runtime_status.set(self._t("running"))
                 first_monitor = next(iter(self.manager.monitors.values()), None)
                 if first_monitor is not None:
+                    self.gui_started_at = first_monitor.started_at
                     self.started_at.set(format_timestamp(first_monitor.started_at))
             elif any(value == "already_running" for value in result.values()):
-                self.runtime_status.set(STATUS_RUNNING)
+                self.runtime_status.set(self._t("running"))
             self.refresh()
         except Exception as exc:  # pragma: no cover - Tk callback guard
-            self.runtime_status.set(STATUS_ERROR)
-            messagebox.showerror("启动失败", str(exc))
+            self.runtime_status.set(self._t("error"))
+            messagebox.showerror(self._t("start_error"), str(exc))
 
     def stop_monitor(self) -> None:
         try:
             self.manager.request_stop()
-            self.runtime_status.set(STATUS_STOPPING)
+            self.runtime_status.set(self._t("stopping"))
             self._poll_stop(20)
         except Exception as exc:  # pragma: no cover - Tk callback guard
-            self.runtime_status.set(STATUS_ERROR)
-            messagebox.showerror("停止失败", str(exc))
+            self.runtime_status.set(self._t("error"))
+            messagebox.showerror(self._t("stop_error"), str(exc))
 
     def _poll_stop(self, remaining_seconds: int) -> None:
         self.manager.refresh_exited()
         if not self.manager.alive_kinds():
-            self.runtime_status.set(STATUS_IDLE)
+            self.runtime_status.set(self._t("idle"))
             self.refresh()
             return
         if remaining_seconds <= 0:
-            messagebox.showwarning("仍在停止", "监控进程尚未在 20 秒内退出。")
+            messagebox.showwarning(self._t("stop_warning_title"), self._t("stop_warning"))
             return
         self.manager.request_stop_if_alive()
         self.window.after(1000, lambda: self._poll_stop(remaining_seconds - 1))
 
     def refresh(self) -> None:
         self.manager.refresh_exited()
-        if self.runtime_status.get() == STATUS_RUNNING and not self.manager.alive_kinds():
-            self.runtime_status.set(STATUS_IDLE)
-        snapshot = load_gui_view_model(
+        runtime_state = self._runtime_state()
+        if not runtime_state.any_alive and self.runtime_status.get() == self._t("running"):
+            self.runtime_status.set(self._t("idle"))
+        elif runtime_state.any_alive:
+            self.runtime_status.set(self._t("running"))
+        snapshot = load_gui_view_model_for_runtime(
             self.project_root,
             process_filter=self.filter_text.get(),
+            language=self.language_code,
+            runtime_state=runtime_state,
             runtime_status=self.runtime_status.get(),
         )
         self.current_snapshot = snapshot
-        self.last_sample.set(str(snapshot["latest_sample_display"]))
-        for key, (name_var, value_var) in self.card_vars.items():
+        self.started_at.set(str(snapshot["started_at_display"] or self._t("empty")))
+        self.latest_summary.set(str(snapshot["latest_summary_text"]))
+        self.next_summary.set(str(snapshot["next_summary_text"]))
+        runtime_lines = snapshot["runtime_lines"]  # type: ignore[index]
+        self.process_state.set(str(runtime_lines[0]))
+        self.codex_state.set(str(runtime_lines[1]))
+        for key, (name_var, value_var, hint_var) in self.card_vars.items():
             card = snapshot["cards"][key]  # type: ignore[index]
+            title_var = self.text_widgets[f"card_{key}_title_var"]
+            title_var.set(str(card["title"]))  # type: ignore[attr-defined]
             name_var.set(str(card["name"]))  # type: ignore[index]
             value_var.set(str(card["value"]))  # type: ignore[index]
+            hint_var.set(str(card["hint"]))  # type: ignore[index]
 
         self._replace_rows(
             self.process_table,
@@ -237,7 +431,6 @@ class DiskWriteWatcherApp:
                     row["write_rate_label"],
                     row["rolling_total_label"],
                     row["pids_label"],
-                    row["app_key"],
                 )
                 for row in snapshot["process_rows"]  # type: ignore[index]
             ],
@@ -284,9 +477,9 @@ class DiskWriteWatcherApp:
     def save_summary(self) -> None:
         try:
             path = save_gui_summary(self.project_root, self.current_snapshot)
-            messagebox.showinfo("已保存", f"摘要已保存到:\n{path}")
+            messagebox.showinfo(self._t("saved_title"), self._t("saved_message").format(path=path))
         except Exception as exc:  # pragma: no cover - Tk callback guard
-            messagebox.showerror("保存失败", str(exc))
+            messagebox.showerror(self._t("save_error"), str(exc))
 
     def _schedule_auto_refresh(self) -> None:
         if self._auto_refresh_after_id is not None:
@@ -294,7 +487,7 @@ class DiskWriteWatcherApp:
             self._auto_refresh_after_id = None
         if not self.auto_refresh.get():
             return
-        interval_ms = int(self.auto_refresh_interval.get()) * 1000
+        interval_ms = parse_interval_label(self.auto_refresh_interval.get()) * 1000
         self._auto_refresh_after_id = self.window.after(interval_ms, self._auto_refresh_tick)
 
     def _auto_refresh_tick(self) -> None:

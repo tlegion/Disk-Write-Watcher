@@ -14,10 +14,162 @@ from process_disk_write_watcher.runtime import create_stop_request
 
 
 GUI_LOG_PREFIXES = {"process": "process_", "codex": "codex_"}
+LANGUAGES = ("zh", "en")
+
+LABELS: dict[str, dict[str, str]] = {
+    "zh": {
+        "title": "硬盘读写监控",
+        "status": "状态",
+        "idle": "未运行",
+        "running": "运行中",
+        "stopping": "停止中",
+        "error": "错误",
+        "start": "启动监控",
+        "stop": "停止",
+        "refresh": "刷新",
+        "save_summary": "保存当前摘要",
+        "started_at": "启动时间",
+        "latest_summary": "最近摘要",
+        "next_summary": "下次摘要",
+        "old_record_waiting": "旧记录 {timestamp}；等待新摘要",
+        "waiting_first_summary": "等待首次摘要",
+        "next_summary_countdown": "约 {seconds} 秒",
+        "process_running": "进程监控: {state}",
+        "codex_running": "Codex 诊断: {state}",
+        "yes": "运行中",
+        "no": "未运行",
+        "monitor_options": "监控选项",
+        "timing": "时间设置",
+        "display": "显示",
+        "process_monitor": "进程监控",
+        "codex_diagnostics": "Codex 诊断",
+        "auto_refresh": "自动刷新",
+        "filter": "筛选应用/进程",
+        "language": "语言",
+        "sample_interval": "采样间隔",
+        "summary_interval": "摘要间隔",
+        "refresh_interval": "刷新间隔",
+        "interval_60_test": "60 秒（测试）",
+        "interval_60": "60 秒",
+        "interval_300": "300 秒",
+        "interval_1800": "1800 秒",
+        "interval_5": "5 秒",
+        "interval_15": "15 秒",
+        "process_ranking": "进程排行",
+        "alerts": "报警",
+        "raw_summary": "原始摘要",
+        "app_process": "应用/进程",
+        "window_write": "窗口写入",
+        "write_rate": "写速",
+        "total_24h": "24小时累计",
+        "pid": "PID",
+        "path": "路径",
+        "exists": "存在",
+        "size": "大小",
+        "delta": "变化",
+        "net_change": "净变化",
+        "same_size_mtime_count": "同大小 mtime 次数",
+        "timestamp": "时间",
+        "type": "类型",
+        "app": "应用",
+        "observed": "观测值",
+        "threshold": "阈值",
+        "action": "建议操作",
+        "card_window_writer": "最近窗口写入",
+        "card_write_rate": "最近写速",
+        "card_rolling_total": "24小时累计写入",
+        "card_codex": "Codex 数据库",
+        "empty": "-",
+        "saved_title": "已保存",
+        "saved_message": "摘要已保存到:\n{path}",
+        "save_error": "保存失败",
+        "start_error": "启动失败",
+        "stop_error": "停止失败",
+        "stop_warning_title": "仍在停止",
+        "stop_warning": "监控进程尚未在 20 秒内退出。",
+    },
+    "en": {
+        "title": "Disk Write Watcher",
+        "status": "Status",
+        "idle": "Idle",
+        "running": "Running",
+        "stopping": "Stopping",
+        "error": "Error",
+        "start": "Start",
+        "stop": "Stop",
+        "refresh": "Refresh",
+        "save_summary": "Save Summary",
+        "started_at": "Started at",
+        "latest_summary": "Latest summary",
+        "next_summary": "Next summary",
+        "old_record_waiting": "old record {timestamp}; waiting for new summary",
+        "waiting_first_summary": "Waiting for first summary",
+        "next_summary_countdown": "in ~{seconds}s",
+        "process_running": "Process Monitor: {state}",
+        "codex_running": "Codex Diagnostics: {state}",
+        "yes": "Running",
+        "no": "Idle",
+        "monitor_options": "Monitor Options",
+        "timing": "Timing",
+        "display": "Display",
+        "process_monitor": "Process Monitor",
+        "codex_diagnostics": "Codex Diagnostics",
+        "auto_refresh": "Auto Refresh",
+        "filter": "Filter app/process",
+        "language": "Language",
+        "sample_interval": "Sample Interval",
+        "summary_interval": "Summary Interval",
+        "refresh_interval": "Refresh Interval",
+        "interval_60_test": "60s (test)",
+        "interval_60": "60s",
+        "interval_300": "300s",
+        "interval_1800": "1800s",
+        "interval_5": "5s",
+        "interval_15": "15s",
+        "process_ranking": "Process Ranking",
+        "alerts": "Alerts",
+        "raw_summary": "Raw Summary",
+        "app_process": "App / Process",
+        "window_write": "Window Write",
+        "write_rate": "Write Rate",
+        "total_24h": "24h Total",
+        "pid": "PID",
+        "path": "Path",
+        "exists": "Exists",
+        "size": "Size",
+        "delta": "Delta",
+        "net_change": "Net Change",
+        "same_size_mtime_count": "Same-size mtime count",
+        "timestamp": "Timestamp",
+        "type": "Type",
+        "app": "App",
+        "observed": "Observed",
+        "threshold": "Threshold",
+        "action": "Action",
+        "card_window_writer": "Top Window Writer",
+        "card_write_rate": "Top Write Rate",
+        "card_rolling_total": "Top Rolling Total",
+        "card_codex": "Codex DB / Churn",
+        "empty": "-",
+        "saved_title": "Saved",
+        "saved_message": "Summary saved to:\n{path}",
+        "save_error": "Save failed",
+        "start_error": "Start failed",
+        "stop_error": "Stop failed",
+        "stop_warning_title": "Still stopping",
+        "stop_warning": "Monitor processes have not exited within 20 seconds.",
+    },
+}
 
 
 class ProcessLike(Protocol):
     def poll(self) -> int | None: ...
+
+
+def labels_for(language: str) -> dict[str, str]:
+    if language not in LABELS:
+        return LABELS["zh"]
+    return LABELS[language]
 
 
 def format_timestamp(value: Any) -> str:
@@ -27,6 +179,25 @@ def format_timestamp(value: Any) -> str:
         return datetime.fromtimestamp(float(value)).strftime("%Y-%m-%d %H:%M:%S")
     except (TypeError, ValueError, OSError):
         return str(value)
+
+
+def interval_label(seconds: int, language: str, *, test: bool = False) -> str:
+    labels = labels_for(language)
+    if seconds == 60 and test:
+        return labels["interval_60_test"]
+    return labels.get(f"interval_{seconds}", f"{seconds}s")
+
+
+def parse_interval_label(value: str) -> int:
+    digits = []
+    for char in value:
+        if char.isdigit():
+            digits.append(char)
+        elif digits:
+            break
+    if not digits:
+        raise ValueError(f"interval value must start with digits: {value}")
+    return int("".join(digits))
 
 
 def format_mib(value: Any) -> str:
@@ -132,6 +303,18 @@ class GuiMonitorConfig:
     summary_every: int = 300
 
 
+@dataclass(frozen=True, slots=True)
+class GuiRuntimeState:
+    process_alive: bool = False
+    codex_alive: bool = False
+    started_at: float | None = None
+    summary_every: int = 300
+
+    @property
+    def any_alive(self) -> bool:
+        return self.process_alive or self.codex_alive
+
+
 @dataclass(slots=True)
 class ManagedMonitor:
     kind: str
@@ -209,6 +392,85 @@ class GuiProcessManager:
 
 
 def load_gui_view_model(root: str | Path | None, *, process_filter: str = "", runtime_status: str = "未运行") -> dict[str, Any]:
+    return load_gui_view_model_for_runtime(
+        root,
+        process_filter=process_filter,
+        language="zh",
+        runtime_state=GuiRuntimeState(),
+        runtime_status=runtime_status,
+    )
+
+
+def build_summary_status(
+    *,
+    latest_summary_timestamp: Any,
+    runtime_state: GuiRuntimeState,
+    language: str,
+    now: float | None = None,
+) -> dict[str, Any]:
+    labels = labels_for(language)
+    latest = None
+    try:
+        if latest_summary_timestamp is not None:
+            latest = float(latest_summary_timestamp)
+    except (TypeError, ValueError):
+        latest = None
+
+    started_at = runtime_state.started_at
+    current_time = datetime.now().timestamp() if now is None else now
+    latest_display = format_timestamp(latest) if latest is not None else ""
+    is_stale = bool(started_at is not None and latest is not None and latest < started_at)
+    has_fresh_summary = bool(started_at is not None and latest is not None and latest >= started_at)
+    waiting = bool(runtime_state.any_alive and started_at is not None and not has_fresh_summary)
+
+    if is_stale:
+        latest_text = labels["old_record_waiting"].format(timestamp=latest_display)
+    elif latest_display:
+        latest_text = latest_display
+    elif waiting:
+        latest_text = labels["waiting_first_summary"]
+    else:
+        latest_text = labels["empty"]
+
+    next_reference = latest if has_fresh_summary else started_at
+    next_text = labels["waiting_first_summary"]
+    next_seconds = None
+    if runtime_state.any_alive and next_reference is not None:
+        next_at = next_reference + runtime_state.summary_every
+        next_seconds = max(0, int(round(next_at - current_time)))
+        next_text = labels["next_summary_countdown"].format(seconds=next_seconds)
+
+    return {
+        "latest_summary_timestamp": latest,
+        "latest_summary_display": latest_display,
+        "latest_summary_text": latest_text,
+        "latest_summary_is_stale": is_stale,
+        "waiting_for_first_summary": waiting,
+        "next_summary_seconds": next_seconds,
+        "next_summary_text": next_text,
+    }
+
+
+def runtime_status_text(runtime_state: GuiRuntimeState, language: str, fallback: str | None = None) -> str:
+    labels = labels_for(language)
+    if runtime_state.any_alive:
+        return labels["running"]
+    if fallback:
+        return fallback
+    return labels["idle"]
+
+
+def load_gui_view_model_for_runtime(
+    root: str | Path | None,
+    *,
+    process_filter: str = "",
+    language: str = "zh",
+    runtime_state: GuiRuntimeState | None = None,
+    runtime_status: str | None = None,
+    now: float | None = None,
+) -> dict[str, Any]:
+    labels = labels_for(language)
+    runtime_state = runtime_state or GuiRuntimeState()
     base = project_root(root)
     paths = read_only_log_paths(base)
     summary = read_last_jsonl_records(paths["summary"], 10)
@@ -216,6 +478,12 @@ def load_gui_view_model(root: str | Path | None, *, process_filter: str = "", ru
     codex = read_last_jsonl_records(paths["codex_churn"], 10)
     latest_summary = summary.records[-1] if summary.records else {}
     latest_codex = codex.records[-1] if codex.records else {}
+    summary_status = build_summary_status(
+        latest_summary_timestamp=latest_summary.get("timestamp"),
+        runtime_state=runtime_state,
+        language=language,
+        now=now,
+    )
 
     write_records = [record for record in _as_list(latest_summary.get("top_apps_by_write_delta")) if isinstance(record, dict)]
     rolling_records = [
@@ -239,6 +507,11 @@ def load_gui_view_model(root: str | Path | None, *, process_filter: str = "", ru
         "codex_churn_log_exists": paths["codex_churn"].is_file(),
         "latest_summary_timestamp": latest_summary.get("timestamp"),
         "latest_codex_churn_timestamp": latest_codex.get("timestamp"),
+        "process_monitor_alive": runtime_state.process_alive,
+        "codex_churn_alive": runtime_state.codex_alive,
+        "started_at": runtime_state.started_at,
+        "summary_every": runtime_state.summary_every,
+        "summary_status": summary_status,
         "recent_alert_count": len(alert_rows),
         "corrupt_line_counts": {
             "summary": summary.corrupt_line_count,
@@ -256,31 +529,59 @@ def load_gui_view_model(root: str | Path | None, *, process_filter: str = "", ru
 
     return {
         "root": str(base),
-        "runtime_status": runtime_status,
+        "language": language,
+        "labels": labels,
+        "runtime_status": runtime_status or runtime_status_text(runtime_state, language),
+        "runtime_lines": [
+            labels["process_running"].format(state=labels["yes"] if runtime_state.process_alive else labels["no"]),
+            labels["codex_running"].format(state=labels["yes"] if runtime_state.codex_alive else labels["no"]),
+        ],
+        "started_at_timestamp": runtime_state.started_at,
+        "started_at_display": format_timestamp(runtime_state.started_at),
+        "latest_summary_timestamp": summary_status["latest_summary_timestamp"],
+        "latest_summary_display": summary_status["latest_summary_display"],
+        "latest_summary_text": summary_status["latest_summary_text"],
+        "latest_summary_is_stale": summary_status["latest_summary_is_stale"],
+        "waiting_for_first_summary": summary_status["waiting_for_first_summary"],
+        "next_summary_seconds": summary_status["next_summary_seconds"],
+        "next_summary_text": summary_status["next_summary_text"],
+        "latest_codex_churn_timestamp": latest_codex.get("timestamp"),
+        "latest_codex_churn_display": format_timestamp(latest_codex.get("timestamp")),
         "latest_sample_timestamp": latest_summary.get("timestamp") or latest_codex.get("timestamp"),
         "latest_sample_display": format_timestamp(latest_summary.get("timestamp") or latest_codex.get("timestamp")),
         "cards": {
             "top_write_delta": {
-                "title": "最近写入窗口 Top App",
+                "title": labels["card_window_writer"],
                 "name": top_writer.get("display_name", "-"),
                 "value": top_writer.get("window_write_label", "-"),
+                "hint": labels["window_write"],
             },
             "top_write_rate": {
-                "title": "最近写速 Top App",
+                "title": labels["card_write_rate"],
                 "name": top_rate.get("display_name", "-"),
                 "value": top_rate.get("write_rate_label", "-"),
+                "hint": labels["write_rate"],
             },
             "top_rolling_total": {
-                "title": "Rolling 24h Top App",
+                "title": labels["card_rolling_total"],
                 "name": top_rolling.get("display_name", "-"),
                 "value": top_rolling.get("rolling_total_label", "-"),
+                "hint": labels["total_24h"],
             },
             "codex_db": {
-                "title": "Codex DB / Churn",
+                "title": labels["card_codex"],
                 "name": codex_db.get("path", "-"),
                 "value": format_mib(codex_db.get("size_mib")) if codex_db else "-",
+                "hint": labels["codex_diagnostics"],
             },
         },
+        "process_table_columns": [
+            labels["app_process"],
+            labels["window_write"],
+            labels["write_rate"],
+            labels["total_24h"],
+            labels["pid"],
+        ],
         "process_rows": process_rows,
         "codex_rows": codex_rows,
         "alert_rows": alert_rows,
