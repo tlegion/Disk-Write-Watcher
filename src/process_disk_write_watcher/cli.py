@@ -416,8 +416,9 @@ def _run(
                     append_jsonl(paths["alerts"], asdict(alert))
                 alert_count_since_summary += len(alerts)
                 top_write_apps = sorted(observations, key=lambda item: item.write_delta, reverse=True)[:10]
+                all_rolling_apps = tuple(rolling_window.totals(snapshot.timestamp))
                 top_rolling_apps = sorted(
-                    rolling_window.totals(snapshot.timestamp),
+                    all_rolling_apps,
                     key=lambda item: item.rolling_total_bytes,
                     reverse=True,
                 )[:10]
@@ -427,7 +428,7 @@ def _run(
                     reverse=True,
                 )[:10]
                 top_logical_groups_by_rolling_total = sorted(
-                    logical_group_records(tuple(top_rolling_apps)),
+                    logical_group_records(all_rolling_apps),
                     key=lambda item: item["rolling_total_bytes"],
                     reverse=True,
                 )[:10]

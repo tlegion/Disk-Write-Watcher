@@ -449,6 +449,83 @@ def test_summary_rolling_top_is_capped_to_10(tmp_path) -> None:
     assert len(record["top_apps_by_rolling_total_bytes"]) == 10
 
 
+def test_summary_rolling_logical_groups_use_all_rolling_apps(tmp_path) -> None:
+    clock = {"now": 0.0}
+
+    def fake_wait(**_kwargs) -> _WaitResult:
+        clock["now"] += 60.0
+        return _WaitResult.INTERVAL_ELAPSED
+
+    baseline = [
+        {
+            "timestamp": 0,
+            "pid": pid,
+            "create_time": float(pid),
+            "process_name": f"App {pid}",
+            "executable_path": f"/usr/bin/app-{pid}",
+            "write_bytes_total": 0,
+        }
+        for pid in range(20)
+    ] + [
+        {
+            "timestamp": 0,
+            "pid": 100,
+            "create_time": 100.0,
+            "process_name": "codex",
+            "executable_path": "/Users/test/.codex/bin/codex",
+            "write_bytes_total": 0,
+        },
+        {
+            "timestamp": 0,
+            "pid": 101,
+            "create_time": 101.0,
+            "process_name": "ChatGPT",
+            "executable_path": "/Applications/ChatGPT.app/Contents/MacOS/ChatGPT",
+            "write_bytes_total": 0,
+        },
+    ]
+    next_rows = [
+        {
+            **row,
+            "timestamp": 60,
+            "write_bytes_total": (row["pid"] + 1) * 100,
+        }
+        for row in baseline[:20]
+    ] + [
+        {
+            **baseline[20],
+            "timestamp": 60,
+            "write_bytes_total": 100,
+        },
+        {
+            **baseline[21],
+            "timestamp": 60,
+            "write_bytes_total": 200,
+        },
+    ]
+
+    result = _run(
+        60,
+        tmp_path,
+        max_samples=1,
+        backend_factory=lambda: _fake_backend_from_rows([baseline, next_rows]),
+        wait_for_interval=fake_wait,
+        now=lambda: clock["now"],
+        stage1_config=Stage1Config(sample_interval_seconds=60, summary_interval_seconds=60),
+    )
+
+    record = json.loads((tmp_path / "logs" / "summary.jsonl").read_text(encoding="utf-8").splitlines()[0])
+    top_rolling_names = {item["display_name"] for item in record["top_apps_by_rolling_total_bytes"]}
+    rolling_groups = record["top_logical_groups_by_rolling_total"]
+    codex_group = next(
+        item for item in rolling_groups if item["logical_group_key"] == "codex_chatgpt"
+    )
+    assert result == 0
+    assert "codex" not in top_rolling_names
+    assert "ChatGPT" not in top_rolling_names
+    assert codex_group["rolling_total_bytes"] == 300
+
+
 def test_alert_jsonl_appends_immediately(tmp_path) -> None:
     result = _run(
         60,
