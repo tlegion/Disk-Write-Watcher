@@ -40,6 +40,9 @@ python -m process_disk_write_watcher --root . run --interval 60 --summary-every 
 python -m process_disk_write_watcher --root . run --interval 300 --summary-every 1800
 python -m process_disk_write_watcher --root . codex-churn-once
 python -m process_disk_write_watcher --root . codex-churn-run --interval 60 --summary-every 60 --max-samples 2
+python -m process_disk_write_watcher --root . status
+python -m process_disk_write_watcher --root . read-summary
+python -m process_disk_write_watcher --root . read-summary --kind codex --limit 10
 python -m process_disk_write_watcher --root . stop
 ```
 
@@ -64,6 +67,22 @@ Default alert thresholds are:
 Stdout and summary records include raw byte fields plus readable companions. Recent write entries include `write_delta_bytes`, `write_delta_mib`, `write_rate_bytes_per_second`, and `write_rate_mib_per_second`. Rolling-total summary entries include `rolling_total_bytes` and `rolling_total_gib`. Alert JSONL records keep raw `observed_value` and `threshold` values and add readable MiB/sec or GiB metadata where it applies.
 
 Summary records include top apps by recent write delta and rolling 24h total, capped to 10 entries each. App-level alerting uses aggregated multi-process app activity, while PID-level samples remain the source data.
+
+## Read-Only Status
+
+Use `status` and `read-summary` to inspect existing project-local JSONL logs without tailing files manually:
+
+```bash
+.venv/bin/python -m process_disk_write_watcher --root . status
+.venv/bin/python -m process_disk_write_watcher --root . read-summary
+.venv/bin/python -m process_disk_write_watcher --root . read-summary --kind codex --limit 10
+```
+
+These commands only read existing `logs/summary.jsonl`, `logs/alerts.jsonl`, and `logs/codex_churn.jsonl` under the selected `--root`. They do not create `state/`, `logs/`, or `exports/`; do not modify `state/stop.request`; do not sample processes; and do not stat monitored Codex files.
+
+`status` prints a compact JSON object with log existence, log sizes, latest timestamps, recent alert count, latest top writer/rolling-total app, compact latest Codex file churn fields, and corrupt JSONL line counts.
+
+`read-summary` prints recent reduced records from Stage 1 process summaries, alerts, and Stage 2 Codex churn. It accepts `--limit N` with a positive integer defaulting to 5, and `--kind process|alerts|codex|all` to filter the output.
 
 ## Stage 2 Codex Churn
 

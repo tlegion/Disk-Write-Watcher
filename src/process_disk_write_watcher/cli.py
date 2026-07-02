@@ -12,6 +12,7 @@ from contextlib import contextmanager
 from enum import StrEnum
 from pathlib import Path
 from types import FrameType
+from typing import Any
 
 from process_disk_write_watcher.backends import default_backend
 from process_disk_write_watcher.backends.base import ProcessIoBackend
@@ -22,7 +23,8 @@ from process_disk_write_watcher.formatting import bytes_per_second_to_mib_per_se
 from process_disk_write_watcher.jsonl import append_jsonl, log_paths
 from process_disk_write_watcher.models import AppObservation, CodexFileSample
 from process_disk_write_watcher.observation import RollingWriteWindow, observations_from_samples
-from process_disk_write_watcher.paths import ensure_runtime_dirs
+from process_disk_write_watcher.paths import ensure_runtime_dirs, project_root
+from process_disk_write_watcher.read_logs import read_last_jsonl_records, read_only_log_paths
 from process_disk_write_watcher.runtime import clear_stop_request, create_stop_request, stop_requested
 from process_disk_write_watcher.sampler import ProcessSampler
 
@@ -146,6 +148,126 @@ def _codex_churn_record(samples: tuple[CodexFileSample, ...]) -> dict[str, objec
         "paths": [str(sample.path) for sample in samples],
         "files": [_codex_file_record(sample) for sample in samples],
     }
+
+
+def _compact_process_summary(record: dict[str, Any]) -> dict[str, Any]:
+    top_write_apps = record.get("top_apps_by_write_delta", [])
+    top_rolling_apps = record.get("top_apps_by_rolling_total_bytes", [])
+    if not isinstance(top_write_apps, list):
+        top_write_apps = []
+    if not isinstance(top_rolling_apps, list):
+        top_rolling_apps = []
+    return {
+        "timestamp": record.get("timestamp"),
+        "sample_count": record.get("sample_count"),
+        "inaccessible_count": record.get("inaccessible_count"),
+        "skipped_count": record.get("skipped_count"),
+        "alert_count": record.get("alert_count"),
+        "top_apps_by_write_delta": top_write_apps[:5],
+        "top_apps_by_rolling_total_bytes": top_rolling_apps[:5],
+    }
+
+
+def _compact_codex_file(record: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "path": record.get("path"),
+        "exists": record.get("exists"),
+        "size_mib": record.get("size_mib"),
+        "size_delta_mib": record.get("size_delta_mib"),
+        "net_change_mib": record.get("net_change_mib"),
+        "same_size_mtime_change_count": record.get("same_size_mtime_change_count"),
+    }
+
+
+def _compact_codex_churn(record: dict[str, Any]) -> dict[str, Any]:
+    files = record.get("files", [])
+    if not isinstance(files, list):
+        files = []
+    return {
+        "timestamp": record.get("timestamp"),
+        "files": [_compact_codex_file(item) for item in files if isinstance(item, dict)],
+    }
+
+
+def _latest_timestamp(records: list[dict[str, Any]]) -> Any:
+    if not records:
+        return None
+    return records[-1].get("timestamp")
+
+
+def _first_dict(value: Any) -> dict[str, Any]:
+    if not isinstance(value, list):
+        return {}
+    for item in value:
+        if isinstance(item, dict):
+            return item
+    return {}
+
+
+def _read_status(root: str | Path | None) -> int:
+    base = project_root(root)
+    paths = read_only_log_paths(base)
+    reads = {name: read_last_jsonl_records(path, 10) for name, path in paths.items()}
+    latest_summary = reads["summary"].records[-1] if reads["summary"].records else {}
+    latest_codex = reads["codex_churn"].records[-1] if reads["codex_churn"].records else {}
+    latest_alert = reads["alerts"].records[-1] if reads["alerts"].records else {}
+    top_writer = _first_dict(latest_summary.get("top_apps_by_write_delta"))
+    top_rolling = _first_dict(latest_summary.get("top_apps_by_rolling_total_bytes"))
+    latest_codex_files = latest_codex.get("files", [])
+    if not isinstance(latest_codex_files, list):
+        latest_codex_files = []
+
+    output = {
+        "root": str(base),
+        "logs_dir_exists": (base / "logs").is_dir(),
+        "summary_log_exists": paths["summary"].is_file(),
+        "alerts_log_exists": paths["alerts"].is_file(),
+        "codex_churn_log_exists": paths["codex_churn"].is_file(),
+        "summary_log_size_bytes": paths["summary"].stat().st_size if paths["summary"].is_file() else None,
+        "alerts_log_size_bytes": paths["alerts"].stat().st_size if paths["alerts"].is_file() else None,
+        "codex_churn_log_size_bytes": paths["codex_churn"].stat().st_size
+        if paths["codex_churn"].is_file()
+        else None,
+        "latest_summary_timestamp": _latest_timestamp(reads["summary"].records),
+        "latest_codex_churn_timestamp": _latest_timestamp(reads["codex_churn"].records),
+        "latest_alert_timestamp": latest_alert.get("timestamp"),
+        "recent_alert_count": len(reads["alerts"].records),
+        "latest_top_writer_display_name": top_writer.get("display_name"),
+        "latest_top_writer_write_delta_mib": top_writer.get("write_delta_mib"),
+        "latest_top_rolling_display_name": top_rolling.get("display_name"),
+        "latest_top_rolling_total_gib": top_rolling.get("rolling_total_gib"),
+        "latest_codex_files": [_compact_codex_file(item) for item in latest_codex_files if isinstance(item, dict)],
+        "corrupt_line_counts": {name: result.corrupt_line_count for name, result in reads.items()},
+    }
+    print(json.dumps(output, indent=2, sort_keys=True))
+    return 0
+
+
+def _read_summary(root: str | Path | None, *, limit: int, kind: str) -> int:
+    paths = read_only_log_paths(root)
+    read_process = kind in {"process", "all"}
+    read_alerts = kind in {"alerts", "all"}
+    read_codex = kind in {"codex", "all"}
+    process = read_last_jsonl_records(paths["summary"], limit) if read_process else None
+    alerts = read_last_jsonl_records(paths["alerts"], limit) if read_alerts else None
+    codex = read_last_jsonl_records(paths["codex_churn"], limit) if read_codex else None
+
+    output = {
+        "recent_process_summaries": [
+            _compact_process_summary(record) for record in (process.records if process is not None else [])
+        ],
+        "recent_alerts": alerts.records if alerts is not None else [],
+        "recent_codex_churn": [
+            _compact_codex_churn(record) for record in (codex.records if codex is not None else [])
+        ],
+        "corrupt_line_counts": {
+            "summary": process.corrupt_line_count if process is not None else 0,
+            "alerts": alerts.corrupt_line_count if alerts is not None else 0,
+            "codex_churn": codex.corrupt_line_count if codex is not None else 0,
+        },
+    }
+    print(json.dumps(output, indent=2, sort_keys=True))
+    return 0
 
 
 def _wait_for_reporting_interval(
@@ -449,6 +571,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="Exit immediately if a stop request already exists for this root.",
     )
     codex_run.add_argument("--path", action="append", type=_path)
+    subparsers.add_parser("status")
+    read_summary = subparsers.add_parser("read-summary")
+    read_summary.add_argument("--limit", type=_positive_int, default=5)
+    read_summary.add_argument("--kind", choices=("process", "alerts", "codex", "all"), default="all")
     subparsers.add_parser("stop")
     return parser
 
@@ -491,6 +617,10 @@ def main(argv: list[str] | None = None) -> int:
             respect_existing_stop_request=args.respect_existing_stop_request,
             paths=args.path,
         )
+    if args.command == "status":
+        return _read_status(args.root)
+    if args.command == "read-summary":
+        return _read_summary(args.root, limit=args.limit, kind=args.kind)
     if args.command == "stop":
         return _stop(args.root)
     raise ValueError(f"Unknown command: {args.command}")
