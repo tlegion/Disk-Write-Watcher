@@ -76,11 +76,31 @@ class AppAggregate:
 class AlertEvent:
     timestamp: float
     alert_type: str
-    subject_key: str
-    message: str
+    app_key: str
+    display_name: str
+    pid_list: tuple[int, ...]
     observed_value: float
     threshold: float
+    recommended_user_action: str
     metadata: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def subject_key(self) -> str:
+        return self.app_key
+
+
+@dataclass(frozen=True, slots=True)
+class AppObservation:
+    timestamp: float
+    app_key: str
+    display_name: str
+    pids: tuple[int, ...]
+    read_delta: int
+    write_delta: int
+    sample_gap_seconds: float
+    gap_status: GapStatus
+    write_rate_bytes_per_second: float
+    rolling_total_bytes: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,8 +110,8 @@ class CodexFileSample:
     timestamp: float
     size_bytes: int = 0
     size_delta: int = 0
-    observed_positive_growth: bool = False
-    observed_shrink_or_truncate: bool = False
-    net_change: int = 0
+    observed_growth_total_bytes: int = 0
+    observed_shrink_total_bytes: int = 0
+    net_change_bytes: int = 0
     mtime: float | None = None
-    same_size_mtime_changed: bool = False
+    same_size_mtime_change_count: int = 0

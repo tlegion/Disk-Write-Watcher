@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import ctypes
 import platform
-import struct
 import time
 
 from process_disk_write_watcher.backends.base import ProcessIoBackend
@@ -13,10 +12,31 @@ PROC_PIDPATHINFO_MAXSIZE = 4096
 RUSAGE_INFO_V4 = 4
 
 
-RUSAGE_BUFFER_SIZE = 512
-RUSAGE_START_ABSTIME_OFFSET = 16 + (8 * 8)
-RUSAGE_DISK_READ_OFFSET = 16 + (16 * 8)
-RUSAGE_DISK_WRITE_OFFSET = RUSAGE_DISK_READ_OFFSET + 8
+class RUsageInfoV4(ctypes.Structure):
+    """Named prefix of Darwin's rusage_info_v4 with padding for later fields."""
+
+    _fields_ = [
+        ("ri_uuid", ctypes.c_uint8 * 16),
+        ("ri_user_time", ctypes.c_uint64),
+        ("ri_system_time", ctypes.c_uint64),
+        ("ri_pkg_idle_wkups", ctypes.c_uint64),
+        ("ri_interrupt_wkups", ctypes.c_uint64),
+        ("ri_pageins", ctypes.c_uint64),
+        ("ri_wired_size", ctypes.c_uint64),
+        ("ri_resident_size", ctypes.c_uint64),
+        ("ri_phys_footprint", ctypes.c_uint64),
+        ("ri_proc_start_abstime", ctypes.c_uint64),
+        ("ri_proc_exit_abstime", ctypes.c_uint64),
+        ("ri_child_user_time", ctypes.c_uint64),
+        ("ri_child_system_time", ctypes.c_uint64),
+        ("ri_child_pkg_idle_wkups", ctypes.c_uint64),
+        ("ri_child_interrupt_wkups", ctypes.c_uint64),
+        ("ri_child_pageins", ctypes.c_uint64),
+        ("ri_child_elapsed_abstime", ctypes.c_uint64),
+        ("ri_diskio_bytesread", ctypes.c_uint64),
+        ("ri_diskio_byteswritten", ctypes.c_uint64),
+        ("_reserved", ctypes.c_uint8 * 256),
+    ]
 
 
 class MacOSBackend(ProcessIoBackend):
@@ -44,19 +64,19 @@ class MacOSBackend(ProcessIoBackend):
             if pid <= 0:
                 continue
             try:
-                usage = ctypes.create_string_buffer(RUSAGE_BUFFER_SIZE)
-                result = self._libproc.proc_pid_rusage(pid, RUSAGE_INFO_V4, usage)
+                usage = RUsageInfoV4()
+                result = self._libproc.proc_pid_rusage(pid, RUSAGE_INFO_V4, ctypes.byref(usage))
                 if result != 0:
                     inaccessible += 1
                     continue
-                start_abstime = struct.unpack_from("Q", usage.raw, RUSAGE_START_ABSTIME_OFFSET)[0]
-                read_bytes = struct.unpack_from("Q", usage.raw, RUSAGE_DISK_READ_OFFSET)[0]
-                write_bytes = struct.unpack_from("Q", usage.raw, RUSAGE_DISK_WRITE_OFFSET)[0]
                 name = self._process_name(pid) or f"pid-{pid}"
                 path = self._process_path(pid)
+                # This is Darwin absolute time, not Unix wall-clock create time.
+                # It is used only as a stable process-instance key for PID reuse.
+                create_time_key = float(usage.ri_proc_start_abstime) if usage.ri_proc_start_abstime else None
                 identity = ProcessIdentity(
                     pid=pid,
-                    create_time=float(start_abstime) if start_abstime else None,
+                    create_time=create_time_key,
                     process_name=name,
                     executable_path=path,
                 )
@@ -65,8 +85,8 @@ class MacOSBackend(ProcessIoBackend):
                         timestamp=timestamp,
                         platform="macos",
                         identity=identity,
-                        read_bytes_total=int(read_bytes),
-                        write_bytes_total=int(write_bytes),
+                        read_bytes_total=int(usage.ri_diskio_bytesread),
+                        write_bytes_total=int(usage.ri_diskio_byteswritten),
                     )
                 )
             except OSError:
