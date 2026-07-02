@@ -20,4 +20,5 @@ def log_paths(root: Path | str | None = None) -> dict[str, Path]:
     return {
         "summary": paths["logs"] / "summary.jsonl",
         "alerts": paths["logs"] / "alerts.jsonl",
+        "codex_churn": paths["logs"] / "codex_churn.jsonl",
     }

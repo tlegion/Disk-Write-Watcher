@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 from process_disk_write_watcher.config import GIB, MIB
+from process_disk_write_watcher.formatting import bytes_per_second_to_mib_per_second, bytes_to_gib
 from process_disk_write_watcher.models import AlertEvent, AppObservation, GapStatus
 
 MB = MIB
@@ -48,7 +49,11 @@ class AlertEngine:
                         observed_value=float(observation.rolling_total_bytes),
                         threshold=float(self.config.rolling_total_threshold_bytes),
                         recommended_user_action="Review the app's recent disk activity and pause or quit it if unexpected.",
-                        metadata={"window": "24h"},
+                        metadata={
+                            "window": "24h",
+                            "observed_gib": bytes_to_gib(observation.rolling_total_bytes),
+                            "threshold_gib": bytes_to_gib(self.config.rolling_total_threshold_bytes),
+                        },
                     )
                 )
             elif observation.rolling_total_bytes < self.config.rolling_total_threshold_bytes:
@@ -80,7 +85,15 @@ class AlertEngine:
                         observed_value=observation.write_rate_bytes_per_second,
                         threshold=self.config.sustained_write_rate_bytes_per_second,
                         recommended_user_action="Review the app and stop the workload if sustained writes are unexpected.",
-                        metadata={"duration_seconds": state.continuous_high_write_seconds},
+                        metadata={
+                            "duration_seconds": state.continuous_high_write_seconds,
+                            "observed_mib_per_second": bytes_per_second_to_mib_per_second(
+                                observation.write_rate_bytes_per_second
+                            ),
+                            "threshold_mib_per_second": bytes_per_second_to_mib_per_second(
+                                self.config.sustained_write_rate_bytes_per_second
+                            ),
+                        },
                     )
                 )
         return events

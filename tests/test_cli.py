@@ -6,7 +6,15 @@ import threading
 import pytest
 
 from process_disk_write_watcher.backends.fake import FakeBackend
-from process_disk_write_watcher.cli import _WaitResult, _run, _stop, _wait_for_reporting_interval, build_parser, main
+from process_disk_write_watcher.cli import (
+    _WaitResult,
+    _codex_churn_run,
+    _run,
+    _stop,
+    _wait_for_reporting_interval,
+    build_parser,
+    main,
+)
 from process_disk_write_watcher.config import Stage1Config
 from process_disk_write_watcher.runtime import create_stop_request, stop_request_path
 
@@ -101,6 +109,28 @@ def test_run_max_samples_exits_without_ctrl_c(tmp_path, capsys) -> None:
     assert wait_calls == 2
     assert output.out.count('"top_write_apps"') == 2
     assert "sample limit reached" in output.err
+
+
+def test_run_stdout_includes_readable_write_fields_and_raw_bytes(tmp_path, capsys) -> None:
+    result = _run(
+        60,
+        tmp_path,
+        max_samples=1,
+        backend_factory=lambda: _fake_backend(),
+        wait_for_interval=lambda **_kwargs: _WaitResult.INTERVAL_ELAPSED,
+    )
+
+    output = capsys.readouterr()
+    record = json.loads(output.out.splitlines()[0])
+    top_app = record["top_write_apps"][0]
+    assert result == 0
+    assert top_app["app_key"] == "writer"
+    assert top_app["display_name"] == "writer"
+    assert top_app["pids"] == [10]
+    assert top_app["write_delta_bytes"] == 10
+    assert top_app["write_delta_mib"] == 0.0
+    assert top_app["write_rate_bytes_per_second"] > 0
+    assert "write_rate_mib_per_second" in top_app
 
 
 def test_run_does_not_emit_before_interval_elapsed(tmp_path, capsys) -> None:
@@ -281,6 +311,13 @@ def test_summary_jsonl_writes_only_when_summary_interval_elapses(tmp_path) -> No
     record = json.loads(lines[0])
     assert len(record["top_apps_by_write_delta"]) <= 10
     assert len(record["top_apps_by_rolling_total_bytes"]) <= 10
+    top_write = record["top_apps_by_write_delta"][0]
+    top_rolling = record["top_apps_by_rolling_total_bytes"][0]
+    assert top_write["write_delta_bytes"] == 10
+    assert "write_delta_mib" in top_write
+    assert "write_rate_mib_per_second" in top_write
+    assert top_rolling["rolling_total_bytes"] == 20
+    assert "rolling_total_gib" in top_rolling
 
 
 def test_summary_rolling_top_includes_app_not_in_current_sample(tmp_path) -> None:
@@ -407,6 +444,31 @@ def test_alert_jsonl_appends_immediately(tmp_path) -> None:
     record = json.loads(lines[0])
     assert record["alert_type"] == "rolling_total"
     assert record["display_name"] == "writer"
+    assert record["metadata"]["observed_gib"] == 0.0
+    assert record["metadata"]["threshold_gib"] == 0.0
+
+
+def test_alert_jsonl_sustained_rate_includes_readable_metadata(tmp_path) -> None:
+    result = _run(
+        60,
+        tmp_path,
+        max_samples=1,
+        backend_factory=lambda: _fake_backend(),
+        wait_for_interval=lambda **_kwargs: _WaitResult.INTERVAL_ELAPSED,
+        stage1_config=Stage1Config(
+            sample_interval_seconds=60,
+            summary_interval_seconds=3600,
+            rolling_total_threshold_bytes=10_000,
+            sustained_write_threshold_bytes_per_second=0.1,
+            sustained_duration_seconds=0,
+        ),
+    )
+
+    record = json.loads((tmp_path / "logs" / "alerts.jsonl").read_text(encoding="utf-8").splitlines()[0])
+    assert result == 0
+    assert record["alert_type"] == "sustained_rate"
+    assert "observed_mib_per_second" in record["metadata"]
+    assert record["metadata"]["threshold_mib_per_second"] == 0.0
 
 
 def test_run_handles_keyboard_interrupt(capsys, tmp_path) -> None:
@@ -430,3 +492,159 @@ def test_run_honors_external_stop_event(capsys, tmp_path) -> None:
     output = capsys.readouterr()
     assert result == 0
     assert "run stopped cleanly" in output.err
+
+
+def test_cli_rejects_codex_churn_summary_every_lower_than_interval() -> None:
+    with pytest.raises(SystemExit):
+        main(["codex-churn-run", "--interval", "60", "--summary-every", "30", "--max-samples", "1"])
+
+
+def test_codex_churn_run_max_samples_exits_without_real_sleep(tmp_path, capsys) -> None:
+    log_path = tmp_path / "logs_2.sqlite"
+    log_path.write_bytes(b"abc")
+    wait_calls = 0
+
+    def fake_wait(**_kwargs) -> _WaitResult:
+        nonlocal wait_calls
+        wait_calls += 1
+        log_path.write_bytes(b"abcdef")
+        return _WaitResult.INTERVAL_ELAPSED
+
+    result = _codex_churn_run(
+        60,
+        tmp_path,
+        summary_every=60,
+        max_samples=2,
+        paths=[log_path],
+        wait_for_interval=fake_wait,
+        now=lambda: float(wait_calls * 60),
+    )
+
+    output = capsys.readouterr()
+    assert result == 0
+    assert wait_calls == 2
+    assert output.out.count('"files"') == 2
+    assert "sample limit reached" in output.err
+
+
+def test_codex_churn_run_writes_jsonl_only_at_summary_interval(tmp_path) -> None:
+    log_path = tmp_path / "logs_2.sqlite"
+    log_path.write_bytes(b"a")
+    clock = {"now": 0.0}
+
+    def fake_wait(**_kwargs) -> _WaitResult:
+        clock["now"] += 60.0
+        log_path.write_bytes(b"aa")
+        return _WaitResult.INTERVAL_ELAPSED
+
+    result = _codex_churn_run(
+        60,
+        tmp_path,
+        summary_every=120,
+        max_samples=3,
+        paths=[log_path],
+        wait_for_interval=fake_wait,
+        now=lambda: clock["now"],
+    )
+
+    lines = (tmp_path / "logs" / "codex_churn.jsonl").read_text(encoding="utf-8").splitlines()
+    record = json.loads(lines[0])
+    assert result == 0
+    assert len(lines) == 1
+    assert record["paths"] == [str(log_path)]
+    assert record["files"][0]["size_bytes"] == 2
+    assert "size_mib" in record["files"][0]
+
+
+def test_codex_churn_run_custom_paths_monitor_exactly_supplied_paths(tmp_path, capsys) -> None:
+    first = tmp_path / "first.sqlite"
+    second = tmp_path / "second.sqlite"
+    first.write_bytes(b"abc")
+    second.write_bytes(b"def")
+
+    result = _codex_churn_run(
+        60,
+        tmp_path,
+        summary_every=60,
+        max_samples=1,
+        paths=[first, second],
+        wait_for_interval=lambda **_kwargs: _WaitResult.INTERVAL_ELAPSED,
+        now=lambda: 60.0,
+    )
+
+    record = json.loads(capsys.readouterr().out.splitlines()[0])
+    assert result == 0
+    assert record["paths"] == [str(first), str(second)]
+
+
+def test_codex_churn_run_missing_file_reports_false_without_creating_it(tmp_path, capsys) -> None:
+    missing = tmp_path / "missing.sqlite"
+
+    result = _codex_churn_run(
+        60,
+        tmp_path,
+        summary_every=60,
+        max_samples=1,
+        paths=[missing],
+        wait_for_interval=lambda **_kwargs: _WaitResult.INTERVAL_ELAPSED,
+        now=lambda: 60.0,
+    )
+
+    record = json.loads(capsys.readouterr().out.splitlines()[0])
+    assert result == 0
+    assert record["files"][0]["exists"] is False
+    assert not missing.exists()
+
+
+def test_codex_churn_run_stop_request_during_wait_is_consumed(tmp_path, capsys) -> None:
+    class StopDuringWait:
+        def __init__(self) -> None:
+            self.stopped = False
+
+        def is_set(self) -> bool:
+            return self.stopped
+
+        def set(self) -> None:
+            self.stopped = True
+
+        def wait(self, _seconds: float) -> bool:
+            create_stop_request(tmp_path)
+            return False
+
+    result = _codex_churn_run(60, tmp_path, stop_event=StopDuringWait())  # type: ignore[arg-type]
+
+    output = capsys.readouterr()
+    assert result == 0
+    assert not stop_request_path(tmp_path).exists()
+    assert "shutdown requested by stop file" in output.err
+
+
+def test_codex_churn_run_writes_runtime_files_only_under_explicit_root(tmp_path, monkeypatch) -> None:
+    explicit_root = tmp_path / "root"
+    arbitrary_cwd = tmp_path / "cwd"
+    explicit_root.mkdir()
+    arbitrary_cwd.mkdir()
+    monitored = explicit_root / "logs_2.sqlite"
+    monitored.write_bytes(b"abc")
+    monkeypatch.chdir(arbitrary_cwd)
+    clock = {"now": 0.0}
+
+    def fake_wait(**_kwargs) -> _WaitResult:
+        clock["now"] += 60.0
+        return _WaitResult.INTERVAL_ELAPSED
+
+    result = _codex_churn_run(
+        60,
+        explicit_root,
+        summary_every=60,
+        max_samples=1,
+        paths=[monitored],
+        wait_for_interval=fake_wait,
+        now=lambda: clock["now"],
+    )
+
+    assert result == 0
+    assert (explicit_root / "state").is_dir()
+    assert (explicit_root / "logs" / "codex_churn.jsonl").is_file()
+    assert (explicit_root / "exports").is_dir()
+    assert not (arbitrary_cwd / "state").exists()

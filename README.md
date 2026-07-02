@@ -36,15 +36,16 @@ python -m pytest
 
 ```bash
 python -m process_disk_write_watcher --root . sample-once
-python -m process_disk_write_watcher --root . run --interval 60 --max-samples 2
+python -m process_disk_write_watcher --root . run --interval 60 --summary-every 60 --max-samples 2
 python -m process_disk_write_watcher --root . run --interval 300 --summary-every 1800
 python -m process_disk_write_watcher --root . codex-churn-once
+python -m process_disk_write_watcher --root . codex-churn-run --interval 60 --summary-every 60 --max-samples 2
 python -m process_disk_write_watcher --root . stop
 ```
 
 `--root` controls where `state/`, `logs/`, and `exports/` are created. If omitted, the tool walks upward from the package/current location to find `pyproject.toml`. `run --interval` defaults to 300 seconds and must be at least 60 seconds in normal mode. For safe smoke testing, use `--max-samples` or `--duration-seconds` so the process exits on its own.
 
-`sample-once` prints a structured process snapshot summary. `run` performs repeated samples and reports process/app deltas. `stop` creates `state/stop.request` under the selected project root; a running monitor consumes that file and exits cleanly. Ctrl+C and SIGTERM should also stop `run` cleanly. `codex-churn-once` samples Codex SQLite log file sizes and mtimes only; it does not read file contents.
+`sample-once` prints a structured process snapshot summary. `run` performs repeated samples and reports process/app deltas. `stop` creates `state/stop.request` under the selected project root; a running monitor consumes that file and exits cleanly. Ctrl+C and SIGTERM should also stop safe run modes cleanly.
 
 ## Stage 1 Observation
 
@@ -60,7 +61,23 @@ Default alert thresholds are:
 - sustained duration: `--sustained-minutes 30`
 - rolling total: `--rolling-gib 20` over 24 hours
 
+Stdout and summary records include raw byte fields plus readable companions. Recent write entries include `write_delta_bytes`, `write_delta_mib`, `write_rate_bytes_per_second`, and `write_rate_mib_per_second`. Rolling-total summary entries include `rolling_total_bytes` and `rolling_total_gib`. Alert JSONL records keep raw `observed_value` and `threshold` values and add readable MiB/sec or GiB metadata where it applies.
+
 Summary records include top apps by recent write delta and rolling 24h total, capped to 10 entries each. App-level alerting uses aggregated multi-process app activity, while PID-level samples remain the source data.
+
+## Stage 2 Codex Churn
+
+`codex-churn-once` samples default Codex SQLite log file sizes and mtimes once. `codex-churn-run` repeats that safe stat-only sample loop with the same stop file, SIGINT/SIGTERM, `--max-samples`, and `--duration-seconds` behavior as Stage 1 `run`.
+
+```bash
+python -m process_disk_write_watcher --root . codex-churn-once
+python -m process_disk_write_watcher --root . codex-churn-run --interval 60 --summary-every 60 --max-samples 2
+python -m process_disk_write_watcher --root . codex-churn-run --path ./logs_2.sqlite --path ./logs_2.sqlite-wal
+```
+
+If `--path` is supplied, Stage 2 monitors exactly those paths. Missing files are reported with `exists=false` and are not created. If `--path` is omitted, Stage 2 uses the default Codex log paths. Stage 2 only stats file size and mtime; it does not read Codex log contents.
+
+`codex-churn-run` writes bounded summary records to `logs/codex_churn.jsonl` every `--summary-every` seconds. Each file entry includes raw byte counts plus readable MiB fields for size, delta, cumulative growth, cumulative shrink, and net change.
 
 ## Windows Boundary
 

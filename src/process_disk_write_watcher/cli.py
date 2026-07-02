@@ -18,7 +18,9 @@ from process_disk_write_watcher.backends.base import ProcessIoBackend
 from process_disk_write_watcher.alerts import AlertConfig, AlertEngine
 from process_disk_write_watcher.codex_churn import CodexChurnSampler
 from process_disk_write_watcher.config import GIB, MIB, Stage1Config
+from process_disk_write_watcher.formatting import bytes_per_second_to_mib_per_second, bytes_to_gib, bytes_to_mib
 from process_disk_write_watcher.jsonl import append_jsonl, log_paths
+from process_disk_write_watcher.models import AppObservation, CodexFileSample
 from process_disk_write_watcher.observation import RollingWriteWindow, observations_from_samples
 from process_disk_write_watcher.paths import ensure_runtime_dirs
 from process_disk_write_watcher.runtime import clear_stop_request, create_stop_request, stop_requested
@@ -26,6 +28,8 @@ from process_disk_write_watcher.sampler import ProcessSampler
 
 
 MIN_RUN_INTERVAL_SECONDS = 60.0
+DEFAULT_CODEX_CHURN_INTERVAL_SECONDS = 300.0
+DEFAULT_CODEX_CHURN_SUMMARY_SECONDS = 1800.0
 
 
 class _WaitResult(StrEnum):
@@ -92,6 +96,56 @@ def _positive_float(value: str) -> float:
     if parsed <= 0:
         raise argparse.ArgumentTypeError("value must be a positive number of seconds")
     return parsed
+
+
+def _top_write_app_record(item: AppObservation) -> dict[str, object]:
+    return {
+        "app_key": item.app_key,
+        "display_name": item.display_name,
+        "pids": item.pids,
+        "write_delta_bytes": item.write_delta,
+        "write_delta_mib": bytes_to_mib(item.write_delta),
+        "write_rate_bytes_per_second": item.write_rate_bytes_per_second,
+        "write_rate_mib_per_second": bytes_per_second_to_mib_per_second(item.write_rate_bytes_per_second),
+    }
+
+
+def _top_rolling_app_record(item: AppObservation) -> dict[str, object]:
+    return {
+        "app_key": item.app_key,
+        "display_name": item.display_name,
+        "pids": item.pids,
+        "rolling_total_bytes": item.rolling_total_bytes,
+        "rolling_total_gib": bytes_to_gib(item.rolling_total_bytes),
+    }
+
+
+def _codex_file_record(sample: CodexFileSample) -> dict[str, object]:
+    return {
+        "path": str(sample.path),
+        "exists": sample.exists,
+        "size_bytes": sample.size_bytes,
+        "size_mib": bytes_to_mib(sample.size_bytes),
+        "size_delta_bytes": sample.size_delta,
+        "size_delta_mib": bytes_to_mib(sample.size_delta),
+        "observed_growth_total_bytes": sample.observed_growth_total_bytes,
+        "observed_growth_total_mib": bytes_to_mib(sample.observed_growth_total_bytes),
+        "observed_shrink_total_bytes": sample.observed_shrink_total_bytes,
+        "observed_shrink_total_mib": bytes_to_mib(sample.observed_shrink_total_bytes),
+        "net_change_bytes": sample.net_change_bytes,
+        "net_change_mib": bytes_to_mib(sample.net_change_bytes),
+        "mtime": sample.mtime,
+        "same_size_mtime_change_count": sample.same_size_mtime_change_count,
+    }
+
+
+def _codex_churn_record(samples: tuple[CodexFileSample, ...]) -> dict[str, object]:
+    timestamp = max((sample.timestamp for sample in samples), default=time.time())
+    return {
+        "timestamp": timestamp,
+        "paths": [str(sample.path) for sample in samples],
+        "files": [_codex_file_record(sample) for sample in samples],
+    }
 
 
 def _wait_for_reporting_interval(
@@ -205,14 +259,7 @@ def _run(
                             "platform": snapshot.platform,
                             "sample_count": snapshot.successful_count,
                             "top_write_apps": [
-                                {
-                                    "app_key": item.app_key,
-                                    "display_name": item.display_name,
-                                    "write_delta": item.write_delta,
-                                    "write_rate_bytes_per_second": item.write_rate_bytes_per_second,
-                                    "pids": item.pids,
-                                }
-                                for item in top_write_apps
+                                _top_write_app_record(item) for item in top_write_apps
                             ],
                         },
                         ensure_ascii=False,
@@ -232,23 +279,10 @@ def _run(
                             "inaccessible_count": snapshot.inaccessible_count,
                             "skipped_count": snapshot.skipped_count,
                             "top_apps_by_write_delta": [
-                                {
-                                    "app_key": item.app_key,
-                                    "display_name": item.display_name,
-                                    "write_delta": item.write_delta,
-                                    "write_rate_bytes_per_second": item.write_rate_bytes_per_second,
-                                    "pids": item.pids,
-                                }
-                                for item in top_write_apps
+                                _top_write_app_record(item) for item in top_write_apps
                             ],
                             "top_apps_by_rolling_total_bytes": [
-                                {
-                                    "app_key": item.app_key,
-                                    "display_name": item.display_name,
-                                    "rolling_total_bytes": item.rolling_total_bytes,
-                                    "pids": item.pids,
-                                }
-                                for item in top_rolling_apps
+                                _top_rolling_app_record(item) for item in top_rolling_apps
                             ],
                             "alert_count": alert_count_since_summary,
                         },
@@ -267,30 +301,85 @@ def _run(
         return 0
 
 
-def _codex_churn_once(root: str | None) -> int:
+def _codex_churn_once(root: str | Path | None, paths: list[Path] | None = None) -> int:
     ensure_runtime_dirs(root)
-    samples = CodexChurnSampler().sample()
+    samples = CodexChurnSampler(paths).sample()
     print(
         json.dumps(
-            [
-                {
-                    "path": str(sample.path),
-                    "exists": sample.exists,
-                    "size_bytes": sample.size_bytes,
-                    "size_delta": sample.size_delta,
-                    "observed_growth_total_bytes": sample.observed_growth_total_bytes,
-                    "observed_shrink_total_bytes": sample.observed_shrink_total_bytes,
-                    "net_change_bytes": sample.net_change_bytes,
-                    "mtime": sample.mtime,
-                    "same_size_mtime_change_count": sample.same_size_mtime_change_count,
-                }
-                for sample in samples
-            ],
+            [_codex_file_record(sample) for sample in samples],
             indent=2,
             sort_keys=True,
         )
     )
     return 0
+
+
+def _codex_churn_run(
+    interval: float,
+    root: str | Path | None,
+    *,
+    summary_every: float = DEFAULT_CODEX_CHURN_SUMMARY_SECONDS,
+    max_samples: int | None = None,
+    duration_seconds: float | None = None,
+    respect_existing_stop_request: bool = False,
+    paths: list[Path] | None = None,
+    sampler: CodexChurnSampler | None = None,
+    stop_event: threading.Event | None = None,
+    wait_for_interval: Callable[..., _WaitResult] = _wait_for_reporting_interval,
+    now: Callable[[], float] = time.monotonic,
+) -> int:
+    ensure_runtime_dirs(root)
+    if not respect_existing_stop_request:
+        clear_stop_request(root)
+
+    active_stop_event = stop_event or threading.Event()
+    emitted_samples = 0
+    started = now()
+    last_summary_at = started
+    churn_sampler = sampler or CodexChurnSampler(paths)
+    paths_by_log_name = log_paths(root)
+
+    try:
+        with _shutdown_signals(active_stop_event):
+            churn_sampler.sample()
+            while not active_stop_event.is_set():
+                wait_result = wait_for_interval(
+                    interval=interval,
+                    root=root,
+                    stop_event=active_stop_event,
+                    started_monotonic=started,
+                    duration_seconds=duration_seconds,
+                    now=now,
+                )
+                if wait_result == _WaitResult.STOP_FILE:
+                    print("shutdown requested by stop file", file=sys.stderr, flush=True)
+                    active_stop_event.set()
+                    break
+                if wait_result == _WaitResult.STOP_EVENT:
+                    break
+                if wait_result == _WaitResult.DURATION_ELAPSED:
+                    print("duration limit reached; stopping", file=sys.stderr, flush=True)
+                    break
+
+                record = _codex_churn_record(churn_sampler.sample())
+                print(json.dumps(record, ensure_ascii=False, sort_keys=True), flush=True)
+                emitted_samples += 1
+
+                current_monotonic = now()
+                if current_monotonic - last_summary_at >= summary_every:
+                    append_jsonl(paths_by_log_name["codex_churn"], record)
+                    last_summary_at = current_monotonic
+
+                if max_samples is not None and emitted_samples >= max_samples:
+                    print("sample limit reached; stopping", file=sys.stderr, flush=True)
+                    break
+            if active_stop_event.is_set():
+                print("codex churn run stopped cleanly", file=sys.stderr, flush=True)
+            return 0
+    except KeyboardInterrupt:
+        active_stop_event.set()
+        print("codex churn run stopped by keyboard interrupt", file=sys.stderr, flush=True)
+        return 0
 
 
 def _stop(root: str | None) -> int:
@@ -311,6 +400,10 @@ def _run_interval(value: str) -> float:
             f"normal mode interval must be at least {MIN_RUN_INTERVAL_SECONDS:g} seconds"
         )
     return interval
+
+
+def _path(value: str) -> Path:
+    return Path(value).expanduser()
 
 
 def _mib_per_second(value: str) -> float:
@@ -343,16 +436,26 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Exit immediately if a stop request already exists for this root.",
     )
-    subparsers.add_parser("codex-churn-once")
+    codex_once = subparsers.add_parser("codex-churn-once")
+    codex_once.add_argument("--path", action="append", type=_path)
+    codex_run = subparsers.add_parser("codex-churn-run")
+    codex_run.add_argument("--interval", type=_run_interval, default=DEFAULT_CODEX_CHURN_INTERVAL_SECONDS)
+    codex_run.add_argument("--summary-every", type=_positive_float, default=DEFAULT_CODEX_CHURN_SUMMARY_SECONDS)
+    codex_run.add_argument("--max-samples", type=_positive_int)
+    codex_run.add_argument("--duration-seconds", type=_positive_float)
+    codex_run.add_argument(
+        "--respect-existing-stop-request",
+        action="store_true",
+        help="Exit immediately if a stop request already exists for this root.",
+    )
+    codex_run.add_argument("--path", action="append", type=_path)
     subparsers.add_parser("stop")
     return parser
 
 
 def _validate_run_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
-    if args.command != "run":
-        return
-    if args.summary_every < args.interval:
-        parser.error("--summary-every must be greater than or equal to --interval in normal mode")
+    if args.command in {"run", "codex-churn-run"} and args.summary_every < args.interval:
+        parser.error("--summary-every must be greater than or equal to --interval")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -377,7 +480,17 @@ def main(argv: list[str] | None = None) -> int:
             ),
         )
     if args.command == "codex-churn-once":
-        return _codex_churn_once(args.root)
+        return _codex_churn_once(args.root, args.path)
+    if args.command == "codex-churn-run":
+        return _codex_churn_run(
+            args.interval,
+            args.root,
+            summary_every=args.summary_every,
+            max_samples=args.max_samples,
+            duration_seconds=args.duration_seconds,
+            respect_existing_stop_request=args.respect_existing_stop_request,
+            paths=args.path,
+        )
     if args.command == "stop":
         return _stop(args.root)
     raise ValueError(f"Unknown command: {args.command}")

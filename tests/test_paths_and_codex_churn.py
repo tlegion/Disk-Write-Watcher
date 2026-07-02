@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import os
+import json
 import time
 from pathlib import Path
 
+from process_disk_write_watcher.cli import _codex_churn_once
 from process_disk_write_watcher.codex_churn import CodexChurnSampler, default_codex_log_paths
 from process_disk_write_watcher.paths import ensure_runtime_dirs, project_root
 
@@ -97,3 +99,19 @@ def test_codex_same_size_mtime_change_count(tmp_path) -> None:
     assert second.size_delta == 0
     assert second.same_size_mtime_change_count == 1
     assert third.same_size_mtime_change_count == 2
+
+
+def test_codex_churn_once_includes_readable_size_fields(tmp_path, capsys) -> None:
+    log_path = tmp_path / "logs_2.sqlite"
+    log_path.write_bytes(b"abc")
+
+    result = _codex_churn_once(tmp_path, [log_path])
+
+    record = json.loads(capsys.readouterr().out)[0]
+    assert result == 0
+    assert record["path"] == str(log_path)
+    assert record["exists"] is True
+    assert record["size_bytes"] == 3
+    assert record["size_mib"] == 0.0
+    assert record["size_delta_bytes"] == 0
+    assert "observed_growth_total_mib" in record
