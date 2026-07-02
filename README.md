@@ -43,6 +43,8 @@ python -m process_disk_write_watcher --root . codex-churn-run --interval 60 --su
 python -m process_disk_write_watcher --root . status
 python -m process_disk_write_watcher --root . read-summary
 python -m process_disk_write_watcher --root . read-summary --kind codex --limit 10
+python -m process_disk_write_watcher --root . codex-storage-summary
+python -m process_disk_write_watcher --root . codex-storage-summary --json
 python -m process_disk_write_watcher --root . stop
 .venv/bin/python -m process_disk_write_watcher.gui --root .
 ```
@@ -67,7 +69,7 @@ Default alert thresholds are:
 
 Stdout and summary records include raw byte fields plus readable companions. Recent write entries include `write_delta_bytes`, `write_delta_mib`, `write_rate_bytes_per_second`, and `write_rate_mib_per_second`. Rolling-total summary entries include `rolling_total_bytes` and `rolling_total_gib`. Alert JSONL records keep raw `observed_value` and `threshold` values and add readable MiB/sec or GiB metadata where it applies.
 
-Summary records include top apps by recent write delta and rolling 24h total, capped to 10 entries each. App-level alerting uses aggregated multi-process app activity, while PID-level samples remain the source data.
+Summary records include top apps by recent write delta and rolling 24h total, capped to 10 entries each. App-level alerting uses aggregated multi-process app activity, while PID-level samples remain the source data. Summary records also include optional derived logical groups such as Codex / ChatGPT so helper processes can be read together without replacing the original app rows.
 
 ## Read-Only Status
 
@@ -93,7 +95,7 @@ Launch the first tkinter/ttk GUI with:
 .venv/bin/python -m process_disk_write_watcher.gui --root .
 ```
 
-The GUI opens a local dashboard with status, four metric cards, monitor controls, process ranking, Codex churn, alerts, and a raw JSON summary view. Refresh and auto-refresh are read-only: they only read existing project-local `logs/*.jsonl` files, do not sample processes, do not stat monitored Codex files, and do not create `state/`, `logs/`, or `exports/` if they are missing.
+The GUI opens a local dashboard with status, metric cards, monitor controls, process ranking, Codex diagnostics, alerts, and a raw JSON summary view. Refresh and auto-refresh are read-only: they only read existing project-local `logs/*.jsonl` files, do not sample processes, do not stat monitored Codex files, and do not create `state/`, `logs/`, or `exports/` if they are missing.
 
 Clicking `启动监控` starts safe CLI subprocesses with the current Python executable and the selected intervals:
 
@@ -104,7 +106,21 @@ Subprocess stdout/stderr goes to `logs/gui/`. The GUI creates one run log per su
 
 Clicking `保存当前摘要` writes a user-requested snapshot to `exports/gui_summary_<timestamp>.json`. The GUI creates `exports/` only for this explicit export action.
 
+The Codex diagnostics tab has a separate manual refresh button. It may inspect local Codex metadata using safe aggregate-only methods: file stat metadata, read-only SQLite schema/count/sum/group queries, and JSONL filename/size/mtime summaries. It does not read session JSONL contents, dump log rows, export raw Codex logs, or modify Codex files.
+
 Current limitation: this is the first GUI iteration. The implementation stays cross-platform and standard-library-only; macOS is validated first, and Windows UI smoke testing is still pending.
+
+## Codex Storage Diagnostics
+
+`codex-storage-summary` prints safe local Codex metadata diagnostics:
+
+```bash
+.venv/bin/python -m process_disk_write_watcher --root . codex-storage-summary
+.venv/bin/python -m process_disk_write_watcher --root . codex-storage-summary --json
+.venv/bin/python -m process_disk_write_watcher --root . codex-storage-summary --codex-base /path/to/.codex
+```
+
+The command defaults to `<home>/.codex` and can be pointed at another base for tests. It opens SQLite databases read-only, detects schemas defensively, aggregates counts and sums only when safe columns exist, and summarizes `sessions/` and `archived_sessions/` by file metadata only. It does not create project runtime directories, read JSONL contents, dump message bodies, delete files, or vacuum databases.
 
 ## Stage 2 Codex Churn
 

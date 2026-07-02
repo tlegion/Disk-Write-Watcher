@@ -8,6 +8,7 @@ import subprocess
 import sys
 from typing import Any, Protocol
 
+from process_disk_write_watcher.codex_storage import analyze_codex_storage
 from process_disk_write_watcher.paths import project_root
 from process_disk_write_watcher.read_logs import read_last_jsonl_records, read_only_log_paths
 from process_disk_write_watcher.runtime import create_stop_request
@@ -79,6 +80,21 @@ LABELS: dict[str, dict[str, str]] = {
         "card_write_rate": "最近写速",
         "card_rolling_total": "24小时累计写入",
         "card_codex": "Codex 数据库",
+        "codex_file_size_watch": "Codex 文件大小观察",
+        "codex_file_size_watch_hint": "仅观察 size/mtime，不代表 SQLite 内部真实写入字节。",
+        "refresh_codex_diagnostics": "刷新 Codex 诊断",
+        "sqlite_logs": "SQLite 日志",
+        "recent_rows": "最近5分钟行数",
+        "trace_rows_per_second": "TRACE 行/秒",
+        "estimated_log_bytes": "估算日志字节",
+        "top_targets": "Top targets",
+        "sessions_directory": "Sessions 目录",
+        "jsonl_files": "JSONL 文件数",
+        "largest_jsonl": "最大 JSONL",
+        "archived_sessions": "归档 Sessions",
+        "risk_hints": "风险提示",
+        "logical_group_card": "Codex/ChatGPT 进程组",
+        "evidence": "证据",
         "empty": "-",
         "saved_title": "已保存",
         "saved_message": "摘要已保存到:\n{path}",
@@ -150,6 +166,21 @@ LABELS: dict[str, dict[str, str]] = {
         "card_write_rate": "Top Write Rate",
         "card_rolling_total": "Top Rolling Total",
         "card_codex": "Codex DB / Churn",
+        "codex_file_size_watch": "Codex File Size Watch",
+        "codex_file_size_watch_hint": "Size/mtime only; not true SQLite internal write bytes.",
+        "refresh_codex_diagnostics": "Refresh Codex Diagnostics",
+        "sqlite_logs": "SQLite Logs",
+        "recent_rows": "Recent rows",
+        "trace_rows_per_second": "TRACE rows/sec",
+        "estimated_log_bytes": "Estimated log bytes",
+        "top_targets": "Top targets",
+        "sessions_directory": "Sessions directory",
+        "jsonl_files": "JSONL files",
+        "largest_jsonl": "Largest JSONL",
+        "archived_sessions": "Archived sessions",
+        "risk_hints": "Risk hints",
+        "logical_group_card": "Codex/ChatGPT Process Group",
+        "evidence": "Evidence",
         "empty": "-",
         "saved_title": "Saved",
         "saved_message": "Summary saved to:\n{path}",
@@ -468,6 +499,7 @@ def load_gui_view_model_for_runtime(
     runtime_state: GuiRuntimeState | None = None,
     runtime_status: str | None = None,
     now: float | None = None,
+    codex_storage_diagnostic: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     labels = labels_for(language)
     runtime_state = runtime_state or GuiRuntimeState()
@@ -526,6 +558,15 @@ def load_gui_view_model_for_runtime(
         "corrupt_line_counts": status["corrupt_line_counts"],
     }
     raw_summary = {"status": status, "read_summary": recent_summary}
+    if codex_storage_diagnostic is not None:
+        raw_summary["codex_storage"] = codex_storage_diagnostic
+
+    logical_groups = [
+        row
+        for row in _as_list(latest_summary.get("top_logical_groups_by_write_delta"))
+        if isinstance(row, dict)
+    ]
+    logical_group = _first_dict(logical_groups)
 
     return {
         "root": str(base),
@@ -574,6 +615,12 @@ def load_gui_view_model_for_runtime(
                 "value": format_mib(codex_db.get("size_mib")) if codex_db else "-",
                 "hint": labels["codex_diagnostics"],
             },
+            "logical_group": {
+                "title": labels["logical_group_card"],
+                "name": logical_group.get("logical_group_name", "-"),
+                "value": f"{float(logical_group.get('write_delta_mib') or 0.0):.3f} MiB" if logical_group else "-",
+                "hint": ", ".join(str(item) for item in _as_list(logical_group.get("grouping_evidence"))) if logical_group else "-",
+            },
         },
         "process_table_columns": [
             labels["app_process"],
@@ -584,10 +631,48 @@ def load_gui_view_model_for_runtime(
         ],
         "process_rows": process_rows,
         "codex_rows": codex_rows,
+        "codex_storage": codex_storage_diagnostic,
+        "codex_storage_text": format_codex_storage_diagnostic(codex_storage_diagnostic, language),
         "alert_rows": alert_rows,
         "raw_summary": raw_summary,
         "raw_summary_text": json.dumps(raw_summary, indent=2, sort_keys=True, ensure_ascii=False),
     }
+
+
+def format_codex_storage_diagnostic(diagnostic: dict[str, Any] | None, language: str = "zh") -> str:
+    labels = labels_for(language)
+    if diagnostic is None:
+        return labels["empty"]
+    logs = diagnostic["sqlite_logs"]
+    sessions = diagnostic["sessions"]
+    archived = diagnostic["archived_sessions"]
+    top_targets = logs.get("top_targets") or []
+    largest = sessions.get("largest_files") or []
+    risk_hints = diagnostic.get("risk_hints") or []
+    lines = [
+        f"{labels['sqlite_logs']}: rows={logs.get('total_rows')} opened={logs.get('opened')} error={logs.get('error') or '-'}",
+        f"{labels['recent_rows']}: {logs.get('recent_rows')}",
+        f"{labels['trace_rows_per_second']}: {logs.get('trace_rows_per_second')}",
+        f"{labels['estimated_log_bytes']}: {sum((logs.get('estimated_bytes_by_level') or {}).values())}",
+        f"{labels['top_targets']}: "
+        + (", ".join(f"{item.get('target')} ({item.get('row_count')})" for item in top_targets[:5]) or "-"),
+        f"{labels['sessions_directory']}: {sessions.get('total_size_mib')} MiB",
+        f"{labels['jsonl_files']}: {sessions.get('jsonl_file_count')}",
+        f"{labels['largest_jsonl']}: "
+        + (", ".join(f"{item.get('path')} ({item.get('size_mib')} MiB)" for item in largest[:3]) or "-"),
+        f"{labels['archived_sessions']}: {archived.get('total_size_mib')} MiB / files={archived.get('file_count')}",
+        f"{labels['risk_hints']}: "
+        + (", ".join(str(item.get("kind")) for item in risk_hints) if risk_hints else "-"),
+    ]
+    return "\n".join(lines)
+
+
+def refresh_codex_storage_diagnostic(
+    base_path: Path | str | None = None,
+    *,
+    recent_window_seconds: int = 300,
+) -> dict[str, Any]:
+    return analyze_codex_storage(base_path, recent_window_seconds=recent_window_seconds)
 
 
 def build_process_rows(

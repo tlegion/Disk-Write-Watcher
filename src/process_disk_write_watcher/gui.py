@@ -15,6 +15,7 @@ from process_disk_write_watcher.gui_support import (
     load_gui_view_model,
     load_gui_view_model_for_runtime,
     parse_interval_label,
+    refresh_codex_storage_diagnostic,
     save_gui_summary,
 )
 from process_disk_write_watcher.paths import project_root
@@ -54,6 +55,7 @@ class DiskWriteWatcherApp:
         self.text_widgets: dict[str, object] = {}
         self.notebook_tabs: dict[str, tk.Widget] = {}
         self.current_snapshot: dict[str, object] = {}
+        self.codex_storage_snapshot: dict[str, object] | None = None
         self._auto_refresh_after_id: str | None = None
         self.gui_started_at: float | None = None
 
@@ -156,13 +158,14 @@ class DiskWriteWatcherApp:
 
         cards = ttk.Frame(self.window, padding=(16, 8, 16, 8), style="App.TFrame")
         cards.grid(row=1, column=0, sticky="ew")
-        for column in range(4):
+        for column in range(5):
             cards.columnconfigure(column, weight=1, uniform="cards")
         card_defs = [
             "top_write_delta",
             "top_write_rate",
             "top_rolling_total",
             "codex_db",
+            "logical_group",
         ]
         for column, key in enumerate(card_defs):
             frame = ttk.Frame(cards, padding=14, style="Section.TFrame")
@@ -249,11 +252,7 @@ class DiskWriteWatcherApp:
             "process_ranking",
             ("app_process", "window_write", "write_rate", "total_24h", "pid"),
         )
-        self.codex_table = self._tree_tab(
-            notebook,
-            "codex_diagnostics",
-            ("path", "exists", "size", "delta", "net_change", "same_size_mtime_count"),
-        )
+        self.codex_table = self._codex_tab(notebook)
         self.alerts_table = self._tree_tab(
             notebook,
             "alerts",
@@ -269,6 +268,41 @@ class DiskWriteWatcherApp:
         self.raw_text.configure(yscrollcommand=raw_scroll.set)
         notebook.add(raw_frame, text="")
         self.notebook_tabs["raw_summary"] = raw_frame
+
+    def _codex_tab(self, notebook: ttk.Notebook) -> ttk.Treeview:
+        frame = ttk.Frame(notebook, style="Section.TFrame")
+        frame.rowconfigure(3, weight=1)
+        frame.columnconfigure(0, weight=1)
+        title = ttk.Label(frame, style="CardTitle.TLabel")
+        title.grid(row=0, column=0, sticky="w", padx=8, pady=(8, 2))
+        self.text_widgets["codex_file_size_watch_label"] = title
+        tree_frame = ttk.Frame(frame, style="Section.TFrame")
+        tree_frame.grid(row=1, column=0, sticky="ew", padx=8)
+        tree_frame.columnconfigure(0, weight=1)
+        columns = ("path", "exists", "size", "delta", "net_change", "same_size_mtime_count")
+        tree = ttk.Treeview(tree_frame, columns=columns, show="headings", height=4)
+        for column in columns:
+            tree.heading(column, text="")
+            tree.column(column, width=180 if column == "path" else 120, stretch=True)
+        tree.grid(row=0, column=0, sticky="nsew")
+        scroll = ttk.Scrollbar(tree_frame, orient="vertical", command=tree.yview)
+        scroll.grid(row=0, column=1, sticky="ns")
+        tree.configure(yscrollcommand=scroll.set)
+
+        action_row = ttk.Frame(frame, style="Section.TFrame")
+        action_row.grid(row=2, column=0, sticky="ew", padx=8, pady=(8, 2))
+        refresh_button = ttk.Button(action_row, command=self.refresh_codex_diagnostics)
+        refresh_button.pack(side="left")
+        hint = ttk.Label(action_row, style="Label.TLabel")
+        hint.pack(side="left", padx=(12, 0))
+        self.text_widgets["refresh_codex_diagnostics"] = refresh_button
+        self.text_widgets["codex_file_size_watch_hint"] = hint
+
+        self.codex_storage_text = tk.Text(frame, wrap="word", height=8)
+        self.codex_storage_text.grid(row=3, column=0, sticky="nsew", padx=8, pady=(0, 8))
+        notebook.add(frame, text="")
+        self.notebook_tabs["codex_diagnostics"] = frame
+        return tree
 
     def _tree_tab(self, notebook: ttk.Notebook, tab_key: str, columns: tuple[str, ...]) -> ttk.Treeview:
         frame = ttk.Frame(notebook, style="Section.TFrame")
@@ -318,6 +352,9 @@ class DiskWriteWatcherApp:
             "refresh_interval_label": "refresh_interval",
             "filter_label": "filter",
             "language_label": "language",
+            "refresh_codex_diagnostics": "refresh_codex_diagnostics",
+            "codex_file_size_watch_label": "codex_file_size_watch",
+            "codex_file_size_watch_hint": "codex_file_size_watch_hint",
         }
         for widget_key, label_key in control_map.items():
             widget = self.text_widgets.get(widget_key)
@@ -406,6 +443,7 @@ class DiskWriteWatcherApp:
             language=self.language_code,
             runtime_state=runtime_state,
             runtime_status=self.runtime_status.get(),
+            codex_storage_diagnostic=self.codex_storage_snapshot,
         )
         self.current_snapshot = snapshot
         self.started_at.set(str(snapshot["started_at_display"] or self._t("empty")))
@@ -467,6 +505,10 @@ class DiskWriteWatcherApp:
         self.raw_text.delete("1.0", "end")
         self.raw_text.insert("1.0", str(snapshot["raw_summary_text"]))
         self.raw_text.configure(state="disabled")
+        self.codex_storage_text.configure(state="normal")
+        self.codex_storage_text.delete("1.0", "end")
+        self.codex_storage_text.insert("1.0", str(snapshot["codex_storage_text"]))
+        self.codex_storage_text.configure(state="disabled")
 
     def _replace_rows(self, tree: ttk.Treeview, rows: list[tuple[object, ...]]) -> None:
         for item in tree.get_children():
@@ -480,6 +522,10 @@ class DiskWriteWatcherApp:
             messagebox.showinfo(self._t("saved_title"), self._t("saved_message").format(path=path))
         except Exception as exc:  # pragma: no cover - Tk callback guard
             messagebox.showerror(self._t("save_error"), str(exc))
+
+    def refresh_codex_diagnostics(self) -> None:
+        self.codex_storage_snapshot = refresh_codex_storage_diagnostic()
+        self.refresh()
 
     def _schedule_auto_refresh(self) -> None:
         if self._auto_refresh_after_id is not None:

@@ -14,6 +14,7 @@ from process_disk_write_watcher.gui_support import (
     load_gui_view_model_for_runtime,
     load_gui_view_model,
     prune_gui_logs,
+    refresh_codex_storage_diagnostic,
     save_gui_summary,
 )
 
@@ -253,6 +254,49 @@ def test_process_table_model_excludes_app_key_from_primary_columns_but_keeps_raw
     assert "app_key" in snapshot["process_rows"][0]
     raw_text = snapshot["raw_summary_text"]
     assert "/apps/alpha" in raw_text
+
+
+def test_view_model_can_include_codex_storage_snapshot_without_auto_scanning(tmp_path, monkeypatch) -> None:
+    calls = 0
+
+    def fail_if_called(*_args, **_kwargs):
+        nonlocal calls
+        calls += 1
+        raise AssertionError("auto refresh should not scan Codex storage")
+
+    monkeypatch.setattr("process_disk_write_watcher.gui_support.analyze_codex_storage", fail_if_called)
+
+    snapshot = load_gui_view_model_for_runtime(tmp_path, language="en")
+    with_snapshot = load_gui_view_model_for_runtime(
+        tmp_path,
+        language="en",
+        codex_storage_diagnostic={
+            "sqlite_logs": {"total_rows": 1, "opened": True, "error": None, "recent_rows": 1, "trace_rows_per_second": 0.0, "estimated_bytes_by_level": {}, "top_targets": []},
+            "sessions": {"total_size_mib": 0.0, "jsonl_file_count": 0, "largest_files": []},
+            "archived_sessions": {"total_size_mib": 0.0, "file_count": 0},
+            "risk_hints": [],
+        },
+    )
+
+    assert calls == 0
+    assert snapshot["codex_storage"] is None
+    assert "SQLite Logs" in with_snapshot["codex_storage_text"]
+
+
+def test_manual_codex_diagnostics_refresh_calls_analyzer(tmp_path, monkeypatch) -> None:
+    called = {}
+
+    def fake_analyzer(base_path=None, *, recent_window_seconds=300):
+        called["base_path"] = base_path
+        called["recent_window_seconds"] = recent_window_seconds
+        return {"ok": True}
+
+    monkeypatch.setattr("process_disk_write_watcher.gui_support.analyze_codex_storage", fake_analyzer)
+
+    result = refresh_codex_storage_diagnostic(tmp_path, recent_window_seconds=123)
+
+    assert result == {"ok": True}
+    assert called == {"base_path": tmp_path, "recent_window_seconds": 123}
 
 
 def test_subprocess_command_construction_uses_module_root_and_intervals(tmp_path) -> None:

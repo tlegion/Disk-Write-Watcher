@@ -18,9 +18,11 @@ from process_disk_write_watcher.backends import default_backend
 from process_disk_write_watcher.backends.base import ProcessIoBackend
 from process_disk_write_watcher.alerts import AlertConfig, AlertEngine
 from process_disk_write_watcher.codex_churn import CodexChurnSampler
+from process_disk_write_watcher.codex_storage import analyze_codex_storage
 from process_disk_write_watcher.config import GIB, MIB, Stage1Config
 from process_disk_write_watcher.formatting import bytes_per_second_to_mib_per_second, bytes_to_gib, bytes_to_mib
 from process_disk_write_watcher.jsonl import append_jsonl, log_paths
+from process_disk_write_watcher.logical_groups import logical_group_records
 from process_disk_write_watcher.models import AppObservation, CodexFileSample
 from process_disk_write_watcher.observation import RollingWriteWindow, observations_from_samples
 from process_disk_write_watcher.paths import ensure_runtime_dirs, project_root
@@ -270,6 +272,51 @@ def _read_summary(root: str | Path | None, *, limit: int, kind: str) -> int:
     return 0
 
 
+def _codex_storage_summary(
+    *,
+    codex_base: Path | str | None,
+    recent_window_seconds: int,
+    json_output: bool,
+) -> int:
+    diagnostic = analyze_codex_storage(codex_base, recent_window_seconds=recent_window_seconds)
+    if json_output:
+        print(json.dumps(diagnostic, indent=2, sort_keys=True, ensure_ascii=False))
+        return 0
+
+    logs = diagnostic["sqlite_logs"]
+    sessions = diagnostic["sessions"]
+    archived = diagnostic["archived_sessions"]
+    state_db = diagnostic["state_db"]
+    print(f"Codex base: {diagnostic['base_path']}")
+    print(
+        "SQLite logs: "
+        f"exists={logs['exists']} opened={logs['opened']} rows={logs['total_rows']} "
+        f"recent_rows={logs['recent_rows']} trace_rows_per_second={logs['trace_rows_per_second']}"
+    )
+    print(
+        "Sessions: "
+        f"exists={sessions['exists']} jsonl_files={sessions['jsonl_file_count']} "
+        f"size={sessions['total_size_mib']} MiB truncated={sessions['truncated']}"
+    )
+    print(
+        "Archived sessions: "
+        f"exists={archived['exists']} files={archived['file_count']} "
+        f"size={archived['total_size_mib']} MiB truncated={archived['truncated']}"
+    )
+    print(
+        "State DB: "
+        f"exists={state_db['exists']} opened={state_db['opened']} "
+        f"thread_spawn_edges={state_db['thread_spawn_edges_rows']}"
+    )
+    if diagnostic["risk_hints"]:
+        print("Risk hints:")
+        for hint in diagnostic["risk_hints"]:
+            print(f"- {hint['kind']}: {hint['message']}")
+    else:
+        print("Risk hints: none")
+    return 0
+
+
 def _wait_for_reporting_interval(
     *,
     interval: float,
@@ -374,6 +421,16 @@ def _run(
                     key=lambda item: item.rolling_total_bytes,
                     reverse=True,
                 )[:10]
+                top_logical_groups_by_write_delta = sorted(
+                    logical_group_records(observations),
+                    key=lambda item: item["write_delta_bytes"],
+                    reverse=True,
+                )[:10]
+                top_logical_groups_by_rolling_total = sorted(
+                    logical_group_records(tuple(top_rolling_apps)),
+                    key=lambda item: item["rolling_total_bytes"],
+                    reverse=True,
+                )[:10]
                 print(
                     json.dumps(
                         {
@@ -406,6 +463,8 @@ def _run(
                             "top_apps_by_rolling_total_bytes": [
                                 _top_rolling_app_record(item) for item in top_rolling_apps
                             ],
+                            "top_logical_groups_by_write_delta": top_logical_groups_by_write_delta,
+                            "top_logical_groups_by_rolling_total": top_logical_groups_by_rolling_total,
                             "alert_count": alert_count_since_summary,
                         },
                     )
@@ -575,6 +634,10 @@ def build_parser() -> argparse.ArgumentParser:
     read_summary = subparsers.add_parser("read-summary")
     read_summary.add_argument("--limit", type=_positive_int, default=5)
     read_summary.add_argument("--kind", choices=("process", "alerts", "codex", "all"), default="all")
+    codex_storage = subparsers.add_parser("codex-storage-summary")
+    codex_storage.add_argument("--codex-base", type=_path)
+    codex_storage.add_argument("--recent-window-seconds", type=_positive_int, default=300)
+    codex_storage.add_argument("--json", action="store_true")
     subparsers.add_parser("stop")
     return parser
 
@@ -621,6 +684,12 @@ def main(argv: list[str] | None = None) -> int:
         return _read_status(args.root)
     if args.command == "read-summary":
         return _read_summary(args.root, limit=args.limit, kind=args.kind)
+    if args.command == "codex-storage-summary":
+        return _codex_storage_summary(
+            codex_base=args.codex_base,
+            recent_window_seconds=args.recent_window_seconds,
+            json_output=args.json,
+        )
     if args.command == "stop":
         return _stop(args.root)
     raise ValueError(f"Unknown command: {args.command}")
