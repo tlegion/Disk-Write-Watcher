@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime
 import json
+from math import ceil
 from pathlib import Path
 import subprocess
 import sys
@@ -23,6 +24,7 @@ LABELS: dict[str, dict[str, str]] = {
         "status": "状态",
         "idle": "未运行",
         "running": "运行中",
+        "stalled": "无新数据",
         "stopping": "停止中",
         "error": "错误",
         "start": "启动监控",
@@ -35,6 +37,8 @@ LABELS: dict[str, dict[str, str]] = {
         "old_record_waiting": "旧记录 {timestamp}；等待新摘要",
         "waiting_first_summary": "等待首次摘要",
         "next_summary_countdown": "约 {seconds} 秒",
+        "summary_due": "摘要到期，正在等待新数据",
+        "summary_overdue": "摘要已逾期约 {seconds} 秒",
         "process_running": "进程监控: {state}",
         "codex_running": "Codex 诊断: {state}",
         "yes": "运行中",
@@ -109,6 +113,7 @@ LABELS: dict[str, dict[str, str]] = {
         "status": "Status",
         "idle": "Idle",
         "running": "Running",
+        "stalled": "No new data",
         "stopping": "Stopping",
         "error": "Error",
         "start": "Start",
@@ -121,6 +126,8 @@ LABELS: dict[str, dict[str, str]] = {
         "old_record_waiting": "old record {timestamp}; waiting for new summary",
         "waiting_first_summary": "Waiting for first summary",
         "next_summary_countdown": "in ~{seconds}s",
+        "summary_due": "summary due; waiting for new data",
+        "summary_overdue": "summary overdue by ~{seconds}s",
         "process_running": "Process Monitor: {state}",
         "codex_running": "Codex Diagnostics: {state}",
         "yes": "Running",
@@ -400,6 +407,14 @@ class GuiMonitorConfig:
     interval: int = 60
     summary_every: int = 300
 
+    def validate(self) -> None:
+        if not self.process_enabled and not self.codex_enabled:
+            raise ValueError("select at least one monitor")
+        if self.interval < 60:
+            raise ValueError("sample interval must be at least 60 seconds")
+        if self.summary_every < self.interval:
+            raise ValueError("summary interval must be greater than or equal to sample interval")
+
 
 @dataclass(frozen=True, slots=True)
 class GuiRuntimeState:
@@ -407,6 +422,12 @@ class GuiRuntimeState:
     codex_alive: bool = False
     started_at: float | None = None
     summary_every: int = 300
+    process_started_at: float | None = None
+    codex_started_at: float | None = None
+    process_summary_every: int | None = None
+    codex_summary_every: int | None = None
+    process_interval: int | None = None
+    codex_interval: int | None = None
 
     @property
     def any_alive(self) -> bool:
@@ -419,6 +440,8 @@ class ManagedMonitor:
     process: ProcessLike
     started_at: float
     log_path: Path
+    interval: int
+    summary_every: int
 
     @property
     def is_alive(self) -> bool:
@@ -433,6 +456,7 @@ class GuiProcessManager:
     monitors: dict[str, ManagedMonitor] = field(default_factory=dict)
 
     def start(self, config: GuiMonitorConfig) -> dict[str, str]:
+        config.validate()
         root = project_root(self.root)
         log_dir = root / "logs" / "gui"
         log_dir.mkdir(parents=True, exist_ok=True)
@@ -470,6 +494,8 @@ class GuiProcessManager:
             process=process,
             started_at=datetime.now().timestamp(),
             log_path=log_path,
+            interval=config.interval,
+            summary_every=config.summary_every,
         )
         prune_gui_logs(log_dir, kind=kind, keep=10)
         return "started"
@@ -502,24 +528,64 @@ def load_gui_view_model(root: str | Path | None, *, process_filter: str = "", ru
 def build_summary_status(
     *,
     latest_summary_timestamp: Any,
+    latest_codex_timestamp: Any = None,
     runtime_state: GuiRuntimeState,
     language: str,
     now: float | None = None,
 ) -> dict[str, Any]:
     labels = labels_for(language)
-    latest = None
-    try:
-        if latest_summary_timestamp is not None:
-            latest = float(latest_summary_timestamp)
-    except (TypeError, ValueError):
-        latest = None
 
-    started_at = runtime_state.started_at
+    def numeric_timestamp(value: Any) -> float | None:
+        try:
+            return float(value) if value is not None else None
+        except (TypeError, ValueError):
+            return None
+
+    process_latest = numeric_timestamp(latest_summary_timestamp)
+    codex_latest = numeric_timestamp(latest_codex_timestamp)
     current_time = datetime.now().timestamp() if now is None else now
+
+    sources: list[tuple[float | None, float | None, int]] = []
+    if runtime_state.process_alive:
+        sources.append(
+            (
+                process_latest,
+                runtime_state.process_started_at
+                if runtime_state.process_started_at is not None
+                else runtime_state.started_at,
+                runtime_state.process_summary_every
+                if runtime_state.process_summary_every is not None
+                else runtime_state.summary_every,
+            )
+        )
+    if runtime_state.codex_alive:
+        sources.append(
+            (
+                codex_latest,
+                runtime_state.codex_started_at
+                if runtime_state.codex_started_at is not None
+                else runtime_state.started_at,
+                runtime_state.codex_summary_every
+                if runtime_state.codex_summary_every is not None
+                else runtime_state.summary_every,
+            )
+        )
+
+    active_latest = [latest for latest, _started, _interval in sources if latest is not None]
+    latest = max(active_latest) if active_latest else process_latest
+    if runtime_state.codex_alive and not runtime_state.process_alive:
+        latest = codex_latest
     latest_display = format_timestamp(latest) if latest is not None else ""
-    is_stale = bool(started_at is not None and latest is not None and latest < started_at)
-    has_fresh_summary = bool(started_at is not None and latest is not None and latest >= started_at)
-    waiting = bool(runtime_state.any_alive and started_at is not None and not has_fresh_summary)
+    stale_sources = [
+        latest_value is not None and started is not None and latest_value < started
+        for latest_value, started, _interval in sources
+    ]
+    fresh_sources = [
+        latest_value is not None and started is not None and latest_value >= started
+        for latest_value, started, _interval in sources
+    ]
+    is_stale = any(stale_sources) and not any(fresh_sources)
+    waiting = bool(sources and any(not fresh for fresh in fresh_sources))
 
     if is_stale:
         latest_text = labels["old_record_waiting"].format(timestamp=latest_display)
@@ -530,13 +596,38 @@ def build_summary_status(
     else:
         latest_text = labels["empty"]
 
-    next_reference = latest if has_fresh_summary else started_at
     next_text = labels["waiting_first_summary"]
     next_seconds = None
-    if runtime_state.any_alive and next_reference is not None:
-        next_at = next_reference + runtime_state.summary_every
-        next_seconds = max(0, int(round(next_at - current_time)))
-        next_text = labels["next_summary_countdown"].format(seconds=next_seconds)
+    overdue = False
+    overdue_seconds = 0
+    monitor_stalled = False
+    deadlines: list[float] = []
+    for latest_value, started, interval in sources:
+        if started is None:
+            continue
+        reference = latest_value if latest_value is not None and latest_value >= started else started
+        deadlines.append(reference + interval)
+    if deadlines:
+        remaining = min(deadlines) - current_time
+        if remaining > 0:
+            next_seconds = max(1, ceil(remaining))
+            next_text = labels["next_summary_countdown"].format(seconds=next_seconds)
+        elif remaining == 0:
+            next_text = labels["summary_due"]
+        else:
+            overdue = True
+            overdue_seconds = max(1, ceil(-remaining))
+            next_text = labels["summary_overdue"].format(seconds=overdue_seconds)
+            active_intervals = [
+                interval
+                for alive, interval in (
+                    (runtime_state.process_alive, runtime_state.process_interval),
+                    (runtime_state.codex_alive, runtime_state.codex_interval),
+                )
+                if alive and interval is not None
+            ]
+            progress_grace = max(5, min(active_intervals, default=runtime_state.summary_every))
+            monitor_stalled = overdue_seconds > progress_grace
 
     return {
         "latest_summary_timestamp": latest,
@@ -546,6 +637,9 @@ def build_summary_status(
         "waiting_for_first_summary": waiting,
         "next_summary_seconds": next_seconds,
         "next_summary_text": next_text,
+        "summary_overdue": overdue,
+        "summary_overdue_seconds": overdue_seconds,
+        "monitor_stalled": monitor_stalled,
     }
 
 
@@ -572,13 +666,14 @@ def load_gui_view_model_for_runtime(
     runtime_state = runtime_state or GuiRuntimeState()
     base = project_root(root)
     paths = read_only_log_paths(base)
-    summary = read_last_jsonl_records(paths["summary"], 10)
-    alerts = read_last_jsonl_records(paths["alerts"], 10)
-    codex = read_last_jsonl_records(paths["codex_churn"], 10)
+    summary = read_last_jsonl_records(paths["summary"], 10, scan_all=False)
+    alerts = read_last_jsonl_records(paths["alerts"], 10, scan_all=False)
+    codex = read_last_jsonl_records(paths["codex_churn"], 10, scan_all=False)
     latest_summary = summary.records[-1] if summary.records else {}
     latest_codex = codex.records[-1] if codex.records else {}
     summary_status = build_summary_status(
         latest_summary_timestamp=latest_summary.get("timestamp"),
+        latest_codex_timestamp=latest_codex.get("timestamp"),
         runtime_state=runtime_state,
         language=language,
         now=now,
@@ -653,6 +748,9 @@ def load_gui_view_model_for_runtime(
         "waiting_for_first_summary": summary_status["waiting_for_first_summary"],
         "next_summary_seconds": summary_status["next_summary_seconds"],
         "next_summary_text": summary_status["next_summary_text"],
+        "summary_overdue": summary_status["summary_overdue"],
+        "summary_overdue_seconds": summary_status["summary_overdue_seconds"],
+        "monitor_stalled": summary_status["monitor_stalled"],
         "latest_codex_churn_timestamp": latest_codex.get("timestamp"),
         "latest_codex_churn_display": format_timestamp(latest_codex.get("timestamp")),
         "latest_sample_timestamp": latest_summary.get("timestamp") or latest_codex.get("timestamp"),
@@ -787,6 +885,29 @@ def build_process_rows(
         row["rolling_total_label"] = format_gib(row["rolling_total_gib"])
         rows.append(row)
     return sorted(rows, key=lambda item: item["write_delta_mib"], reverse=True)
+
+
+def sort_process_rows(
+    rows: list[dict[str, Any]],
+    column: str,
+    *,
+    descending: bool,
+) -> list[dict[str, Any]]:
+    """Sort process-table rows by their raw values, never by formatted labels."""
+    if column == "app_process":
+        return sorted(rows, key=lambda row: str(row.get("display_name") or "").casefold(), reverse=descending)
+
+    numeric_fields = {
+        "window_write": "write_delta_mib",
+        "write_rate": "write_rate_mib_per_second",
+        "total_24h": "rolling_total_gib",
+    }
+    field = numeric_fields.get(column)
+    if field is None:
+        raise ValueError(f"unsupported process sort column: {column}")
+
+    rows_by_name = sorted(rows, key=lambda row: str(row.get("display_name") or "").casefold())
+    return sorted(rows_by_name, key=lambda row: float(row.get(field) or 0.0), reverse=descending)
 
 
 def save_gui_summary(root: str | Path, snapshot: dict[str, Any], *, timestamp: str | None = None) -> Path:

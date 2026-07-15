@@ -4,6 +4,8 @@ import json
 from pathlib import Path
 import sys
 
+import pytest
+
 from process_disk_write_watcher.gui_support import (
     GuiMonitorConfig,
     GuiProcessManager,
@@ -19,6 +21,7 @@ from process_disk_write_watcher.gui_support import (
     prune_gui_logs,
     refresh_codex_storage_diagnostic,
     save_gui_summary,
+    sort_process_rows,
 )
 
 
@@ -110,6 +113,42 @@ def test_next_summary_countdown_uses_started_or_latest_summary_reference() -> No
     assert after_fresh_summary["next_summary_seconds"] == 270
 
 
+def test_overdue_summary_is_reported_instead_of_staying_at_zero() -> None:
+    status = build_summary_status(
+        latest_summary_timestamp=None,
+        runtime_state=GuiRuntimeState(process_alive=True, started_at=100.0, summary_every=300),
+        language="en",
+        now=999.0,
+    )
+
+    assert status["next_summary_seconds"] is None
+    assert status["summary_overdue"] is True
+    assert status["summary_overdue_seconds"] == 599
+    assert status["next_summary_text"] == "summary overdue by ~599s"
+    assert status["monitor_stalled"] is True
+
+
+def test_codex_only_countdown_uses_codex_churn_progress(tmp_path) -> None:
+    _write_jsonl(tmp_path / "logs" / "codex_churn.jsonl", [{"timestamp": 350.0, "files": []}])
+
+    snapshot = load_gui_view_model_for_runtime(
+        tmp_path,
+        language="en",
+        runtime_state=GuiRuntimeState(
+            codex_alive=True,
+            started_at=100.0,
+            summary_every=300,
+            codex_started_at=100.0,
+            codex_summary_every=300,
+        ),
+        now=400.0,
+    )
+
+    assert snapshot["latest_summary_timestamp"] == 350.0
+    assert snapshot["next_summary_seconds"] == 250
+    assert snapshot["summary_overdue"] is False
+
+
 def test_gui_view_model_from_logs_returns_cards_and_rows(tmp_path) -> None:
     _write_jsonl(
         tmp_path / "logs" / "summary.jsonl",
@@ -191,6 +230,55 @@ def test_gui_process_filter_matches_display_name_and_app_key(tmp_path) -> None:
 
     assert [row["display_name"] for row in by_name["process_rows"]] == ["Alpha"]
     assert [row["display_name"] for row in by_key["process_rows"]] == ["Beta"]
+
+
+def test_process_rows_sort_text_and_numeric_columns_in_both_directions() -> None:
+    rows = [
+        {
+            "display_name": "zulu",
+            "write_delta_mib": 2.0,
+            "write_rate_mib_per_second": 3.0,
+            "rolling_total_gib": 1.0,
+        },
+        {
+            "display_name": "Alpha",
+            "write_delta_mib": 1.0,
+            "write_rate_mib_per_second": 2.0,
+            "rolling_total_gib": 3.0,
+        },
+        {
+            "display_name": "bravo",
+            "write_delta_mib": 3.0,
+            "write_rate_mib_per_second": 1.0,
+            "rolling_total_gib": 2.0,
+        },
+    ]
+
+    assert [row["display_name"] for row in sort_process_rows(rows, "app_process", descending=False)] == [
+        "Alpha",
+        "bravo",
+        "zulu",
+    ]
+    assert [row["display_name"] for row in sort_process_rows(rows, "app_process", descending=True)] == [
+        "zulu",
+        "bravo",
+        "Alpha",
+    ]
+    assert [row["display_name"] for row in sort_process_rows(rows, "window_write", descending=True)] == [
+        "bravo",
+        "zulu",
+        "Alpha",
+    ]
+    assert [row["display_name"] for row in sort_process_rows(rows, "write_rate", descending=False)] == [
+        "bravo",
+        "Alpha",
+        "zulu",
+    ]
+    assert [row["display_name"] for row in sort_process_rows(rows, "total_24h", descending=True)] == [
+        "Alpha",
+        "bravo",
+        "zulu",
+    ]
 
 
 def test_alert_key_is_stable_and_differentiates_records() -> None:
@@ -407,6 +495,32 @@ def test_start_prevents_duplicate_process_monitor_if_alive(tmp_path) -> None:
     assert len(fake_popen.calls) == 1
     assert fake_popen.calls[0]["shell"] is False
     assert fake_popen.calls[0]["command"][0] == sys.executable
+
+
+def test_started_monitor_keeps_the_config_used_by_the_child(tmp_path) -> None:
+    fake_popen = FakePopenFactory()
+    manager = GuiProcessManager(tmp_path, popen_factory=fake_popen, executable=sys.executable)
+
+    manager.start(
+        GuiMonitorConfig(process_enabled=True, codex_enabled=False, interval=60, summary_every=1800)
+    )
+
+    monitor = manager.monitors["process"]
+    assert monitor.interval == 60
+    assert monitor.summary_every == 1800
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        GuiMonitorConfig(process_enabled=False, codex_enabled=False),
+        GuiMonitorConfig(interval=300, summary_every=60),
+        GuiMonitorConfig(interval=59, summary_every=300),
+    ],
+)
+def test_gui_monitor_config_rejects_invalid_combinations(config) -> None:
+    with pytest.raises(ValueError):
+        config.validate()
 
 
 def test_stop_creates_stop_request_without_broad_kill(tmp_path) -> None:

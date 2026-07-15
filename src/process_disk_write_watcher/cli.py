@@ -329,7 +329,6 @@ def _wait_for_reporting_interval(
     wait_started = now()
     while not stop_event.is_set():
         if stop_requested(root):
-            clear_stop_request(root)
             return _WaitResult.STOP_FILE
 
         elapsed_total = now() - started_monotonic

@@ -51,7 +51,7 @@ python -m process_disk_write_watcher --root . stop
 
 `--root` controls where `state/`, `logs/`, and `exports/` are created. If omitted, the tool walks upward from the package/current location to find `pyproject.toml`. `run --interval` defaults to 300 seconds and must be at least 60 seconds in normal mode. For safe smoke testing, use `--max-samples` or `--duration-seconds` so the process exits on its own.
 
-`sample-once` prints a structured process snapshot summary. `run` performs repeated samples and reports process/app deltas. `stop` creates `state/stop.request` under the selected project root; a running monitor consumes that file and exits cleanly. Ctrl+C and SIGTERM should also stop safe run modes cleanly.
+`sample-once` prints a structured process snapshot summary. `run` performs repeated samples and reports process/app deltas. `stop` creates `state/stop.request` under the selected project root; all running monitors observe the shared request and exit cleanly. The request remains until the next normal start clears it, so process and Codex monitors cannot race to consume it. Ctrl+C and SIGTERM should also stop safe run modes cleanly.
 
 ## Stage 1 Observation
 
@@ -96,6 +96,8 @@ Launch the first tkinter/ttk GUI with:
 ```
 
 The GUI opens a local dashboard with status, metric cards, monitor controls, process ranking, Codex diagnostics, alerts, and a raw JSON summary view. Refresh and auto-refresh are read-only: they only read existing project-local `logs/*.jsonl` files, do not sample processes, do not stat monitored Codex files, and do not create `state/`, `logs/`, or `exports/` if they are missing.
+
+In the process ranking table, click the App/Process, Window Write, Write Rate, or 24h Total heading to sort that column. Clicking the same heading again reverses the order; numeric columns start descending, while App/Process starts alphabetically ascending. The selected ordering remains active across refreshes.
 
 Clicking `启动监控` starts safe CLI subprocesses with the current Python executable and the selected intervals:
 

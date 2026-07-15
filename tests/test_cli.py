@@ -205,7 +205,7 @@ def test_stop_command_creates_stop_request_under_root(tmp_path, capsys) -> None:
     assert str(expected) in output.out
 
 
-def test_run_consumes_existing_stop_request_and_exits(tmp_path, capsys) -> None:
+def test_run_observes_existing_stop_request_and_exits(tmp_path, capsys) -> None:
     path = stop_request_path(tmp_path)
     path.parent.mkdir(parents=True)
     path.write_text("stop\n", encoding="utf-8")
@@ -219,11 +219,11 @@ def test_run_consumes_existing_stop_request_and_exits(tmp_path, capsys) -> None:
 
     output = capsys.readouterr()
     assert result == 0
-    assert not path.exists()
+    assert path.exists()
     assert "shutdown requested by stop file" in output.err
 
 
-def test_wait_consumes_stop_request_created_during_wait(tmp_path) -> None:
+def test_wait_observes_stop_request_created_during_wait(tmp_path) -> None:
     class StopDuringWait:
         def __init__(self) -> None:
             self.waits = 0
@@ -249,7 +249,26 @@ def test_wait_consumes_stop_request_created_during_wait(tmp_path) -> None:
 
     assert result == _WaitResult.STOP_FILE
     assert stop_event.waits == 1
-    assert not stop_request_path(tmp_path).exists()
+    assert stop_request_path(tmp_path).exists()
+
+
+def test_one_stop_request_is_visible_to_both_monitor_waiters(tmp_path) -> None:
+    create_stop_request(tmp_path)
+
+    results = [
+        _wait_for_reporting_interval(
+            interval=60,
+            root=tmp_path,
+            stop_event=threading.Event(),
+            started_monotonic=0,
+            duration_seconds=1,
+            now=lambda: 1,
+        )
+        for _ in range(2)
+    ]
+
+    assert results == [_WaitResult.STOP_FILE, _WaitResult.STOP_FILE]
+    assert stop_request_path(tmp_path).exists()
 
 
 def test_wait_duration_limit_can_end_run_during_wait(tmp_path) -> None:
@@ -700,7 +719,7 @@ def test_codex_churn_run_missing_file_reports_false_without_creating_it(tmp_path
     assert not missing.exists()
 
 
-def test_codex_churn_run_stop_request_during_wait_is_consumed(tmp_path, capsys) -> None:
+def test_codex_churn_run_stop_request_during_wait_remains_visible_to_peers(tmp_path, capsys) -> None:
     class StopDuringWait:
         def __init__(self) -> None:
             self.stopped = False
@@ -719,7 +738,7 @@ def test_codex_churn_run_stop_request_during_wait_is_consumed(tmp_path, capsys) 
 
     output = capsys.readouterr()
     assert result == 0
-    assert not stop_request_path(tmp_path).exists()
+    assert stop_request_path(tmp_path).exists()
     assert "shutdown requested by stop file" in output.err
 
 

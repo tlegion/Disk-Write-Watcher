@@ -19,6 +19,7 @@ from process_disk_write_watcher.gui_support import (
     parse_interval_label,
     refresh_codex_storage_diagnostic,
     save_gui_summary,
+    sort_process_rows,
 )
 from process_disk_write_watcher.paths import project_root
 from process_disk_write_watcher.gui_theme import configure_gui_style, text_widget_options
@@ -30,6 +31,7 @@ STATUS_STOPPING = "停止中"
 STATUS_ERROR = "错误"
 LANGUAGE_DISPLAY = {"中文": "zh", "English": "en"}
 LANGUAGE_NAME = {value: key for key, value in LANGUAGE_DISPLAY.items()}
+PROCESS_SORTABLE_COLUMNS = ("app_process", "window_write", "write_rate", "total_24h")
 
 
 class DiskWriteWatcherApp:
@@ -63,7 +65,9 @@ class DiskWriteWatcherApp:
         self._auto_refresh_after_id: str | None = None
         self._shown_alert_keys: set[str] = set()
         self._alert_popup_initial_load_done = False
-        self.gui_started_at: float | None = None
+        self.last_refresh_error: Exception | None = None
+        self._process_sort_column: str | None = None
+        self._process_sort_descending = False
 
         self._configure_style()
         self._set_interval_labels()
@@ -97,11 +101,21 @@ class DiskWriteWatcherApp:
 
     def _runtime_state(self) -> GuiRuntimeState:
         alive = set(self.manager.alive_kinds())
+        process_monitor = self.manager.monitors.get("process") if "process" in alive else None
+        codex_monitor = self.manager.monitors.get("codex") if "codex" in alive else None
+        active_monitors = [monitor for monitor in (process_monitor, codex_monitor) if monitor is not None]
+        started_at = min((monitor.started_at for monitor in active_monitors), default=None)
         return GuiRuntimeState(
-            process_alive="process" in alive,
-            codex_alive="codex" in alive,
-            started_at=self.gui_started_at if alive else None,
-            summary_every=parse_interval_label(self.summary_interval.get()),
+            process_alive=process_monitor is not None,
+            codex_alive=codex_monitor is not None,
+            started_at=started_at,
+            summary_every=min((monitor.summary_every for monitor in active_monitors), default=300),
+            process_started_at=process_monitor.started_at if process_monitor is not None else None,
+            codex_started_at=codex_monitor.started_at if codex_monitor is not None else None,
+            process_summary_every=process_monitor.summary_every if process_monitor is not None else None,
+            codex_summary_every=codex_monitor.summary_every if codex_monitor is not None else None,
+            process_interval=process_monitor.interval if process_monitor is not None else None,
+            codex_interval=codex_monitor.interval if codex_monitor is not None else None,
         )
 
     def _build_ui(self) -> None:
@@ -245,6 +259,11 @@ class DiskWriteWatcherApp:
             "process_ranking",
             ("app_process", "window_write", "write_rate", "total_24h", "pid"),
         )
+        for column in PROCESS_SORTABLE_COLUMNS:
+            self.process_table.heading(
+                column,
+                command=lambda selected_column=column: self._toggle_process_sort(selected_column),
+            )
         self.codex_table = self._codex_tab(notebook)
         self.alerts_table = self._tree_tab(
             notebook,
@@ -400,6 +419,7 @@ class DiskWriteWatcherApp:
         for tree in (self.process_table, self.codex_table, self.alerts_table):
             for column in tree["columns"]:
                 tree.heading(column, text=labels[column])
+        self._update_process_sort_headings()
 
         self._set_interval_labels()
         self.refresh()
@@ -421,7 +441,6 @@ class DiskWriteWatcherApp:
                 self.runtime_status.set(self._t("running"))
                 first_monitor = next(iter(self.manager.monitors.values()), None)
                 if first_monitor is not None:
-                    self.gui_started_at = first_monitor.started_at
                     self.started_at.set(format_timestamp(first_monitor.started_at))
             elif any(value == "already_running" for value in result.values()):
                 self.runtime_status.set(self._t("running"))
@@ -466,6 +485,8 @@ class DiskWriteWatcherApp:
             runtime_status=self.runtime_status.get(),
             codex_storage_diagnostic=self.codex_storage_snapshot,
         )
+        if snapshot["monitor_stalled"]:
+            self.runtime_status.set(self._t("stalled"))
         self.current_snapshot = snapshot
         self.started_at.set(str(snapshot["started_at_display"] or self._t("empty")))
         self.latest_summary.set(str(snapshot["latest_summary_text"]))
@@ -481,19 +502,7 @@ class DiskWriteWatcherApp:
             value_var.set(str(card["value"]))  # type: ignore[index]
             hint_var.set(str(card["hint"]))  # type: ignore[index]
 
-        self._replace_rows(
-            self.process_table,
-            [
-                (
-                    row["display_name"],
-                    row["window_write_label"],
-                    row["write_rate_label"],
-                    row["rolling_total_label"],
-                    row["pids_label"],
-                )
-                for row in snapshot["process_rows"]  # type: ignore[index]
-            ],
-        )
+        self._render_process_rows(snapshot)
         self._replace_rows(
             self.codex_table,
             [
@@ -551,6 +560,49 @@ class DiskWriteWatcherApp:
         for row in rows:
             tree.insert("", "end", values=row)
 
+    def _toggle_process_sort(self, column: str) -> None:
+        if column not in PROCESS_SORTABLE_COLUMNS:
+            return
+        if self._process_sort_column == column:
+            self._process_sort_descending = not self._process_sort_descending
+        else:
+            self._process_sort_column = column
+            self._process_sort_descending = column != "app_process"
+        self._update_process_sort_headings()
+        self._render_process_rows(self.current_snapshot)
+
+    def _update_process_sort_headings(self) -> None:
+        if not hasattr(self, "process_table"):
+            return
+        for column in PROCESS_SORTABLE_COLUMNS:
+            label = self._t(column)
+            if column == self._process_sort_column:
+                label += " ▼" if self._process_sort_descending else " ▲"
+            self.process_table.heading(column, text=label)
+
+    def _render_process_rows(self, snapshot: dict[str, object]) -> None:
+        raw_rows = snapshot.get("process_rows", [])
+        rows = [row for row in raw_rows if isinstance(row, dict)] if isinstance(raw_rows, list) else []
+        if self._process_sort_column is not None:
+            rows = sort_process_rows(
+                rows,
+                self._process_sort_column,
+                descending=self._process_sort_descending,
+            )
+        self._replace_rows(
+            self.process_table,
+            [
+                (
+                    row["display_name"],
+                    row["window_write_label"],
+                    row["write_rate_label"],
+                    row["rolling_total_label"],
+                    row["pids_label"],
+                )
+                for row in rows
+            ],
+        )
+
     def save_summary(self) -> None:
         try:
             path = save_gui_summary(self.project_root, self.current_snapshot)
@@ -572,8 +624,15 @@ class DiskWriteWatcherApp:
         self._auto_refresh_after_id = self.window.after(interval_ms, self._auto_refresh_tick)
 
     def _auto_refresh_tick(self) -> None:
-        self.refresh()
-        self._schedule_auto_refresh()
+        self._auto_refresh_after_id = None
+        try:
+            self.refresh()
+            self.last_refresh_error = None
+        except Exception as exc:  # pragma: no cover - exercised with a GUI-free callback harness
+            self.last_refresh_error = exc
+            self.runtime_status.set(self._t("error"))
+        finally:
+            self._schedule_auto_refresh()
 
     def run(self) -> None:
         self.window.mainloop()

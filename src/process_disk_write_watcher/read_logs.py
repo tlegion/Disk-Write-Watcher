@@ -25,11 +25,58 @@ def read_only_log_paths(root: Path | str | None = None) -> dict[str, Path]:
     }
 
 
-def read_last_jsonl_records(path: Path, limit: int) -> JsonlReadResult:
+def _decode_jsonl_record(raw_line: bytes) -> dict[str, Any] | None:
+    try:
+        decoded = raw_line.decode("utf-8").strip()
+        if not decoded:
+            return None
+        record = json.loads(decoded)
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    return record if isinstance(record, dict) else None
+
+
+def _read_jsonl_tail(path: Path, limit: int) -> JsonlReadResult:
+    records: list[dict[str, Any]] = []
+    corrupt_line_count = 0
+    chunk_size = 64 * 1024
+    with path.open("rb") as handle:
+        handle.seek(0, 2)
+        position = handle.tell()
+        pending = b""
+        while position > 0 and len(records) < limit:
+            read_size = min(chunk_size, position)
+            position -= read_size
+            handle.seek(position)
+            parts = (handle.read(read_size) + pending).split(b"\n")
+            pending = parts[0]
+            for raw_line in reversed(parts[1:]):
+                if not raw_line.strip():
+                    continue
+                record = _decode_jsonl_record(raw_line)
+                if record is None:
+                    corrupt_line_count += 1
+                else:
+                    records.append(record)
+                    if len(records) >= limit:
+                        break
+        if position == 0 and len(records) < limit and pending.strip():
+            record = _decode_jsonl_record(pending)
+            if record is None:
+                corrupt_line_count += 1
+            else:
+                records.append(record)
+    records.reverse()
+    return JsonlReadResult(records=records, corrupt_line_count=corrupt_line_count)
+
+
+def read_last_jsonl_records(path: Path, limit: int, *, scan_all: bool = True) -> JsonlReadResult:
     if limit <= 0:
         raise ValueError("limit must be positive")
     if not path.is_file():
         return JsonlReadResult(records=[])
+    if not scan_all:
+        return _read_jsonl_tail(path, limit)
 
     records: deque[dict[str, Any]] = deque(maxlen=limit)
     corrupt_line_count = 0
