@@ -21,6 +21,7 @@ from process_disk_write_watcher.gui_support import (
     save_gui_summary,
 )
 from process_disk_write_watcher.paths import project_root
+from process_disk_write_watcher.gui_theme import configure_gui_style, text_widget_options
 
 
 STATUS_IDLE = "未运行"
@@ -56,6 +57,7 @@ class DiskWriteWatcherApp:
         self.card_vars: dict[str, tuple[tk.StringVar, tk.StringVar, tk.StringVar]] = {}
         self.text_widgets: dict[str, object] = {}
         self.notebook_tabs: dict[str, tk.Widget] = {}
+        self.enum_selectors: dict[str, tuple[tk.Menu, tk.StringVar, object | None]] = {}
         self.current_snapshot: dict[str, object] = {}
         self.codex_storage_snapshot: dict[str, object] | None = None
         self._auto_refresh_after_id: str | None = None
@@ -82,19 +84,7 @@ class DiskWriteWatcherApp:
         return self.labels[key]
 
     def _configure_style(self) -> None:
-        self.window.configure(bg="#eef1f5")
-        style = ttk.Style()
-        style.configure("App.TFrame", background="#eef1f5")
-        style.configure("Section.TFrame", background="#ffffff", relief="flat")
-        style.configure("Header.TLabel", background="#ffffff", foreground="#111827", font=("TkDefaultFont", 24, "bold"))
-        style.configure("Label.TLabel", background="#ffffff", foreground="#4b5563")
-        style.configure("Value.TLabel", background="#ffffff", foreground="#111827", font=("TkDefaultFont", 11, "bold"))
-        style.configure("CardTitle.TLabel", background="#ffffff", foreground="#6b7280", font=("TkDefaultFont", 10, "bold"))
-        style.configure("CardName.TLabel", background="#ffffff", foreground="#374151", font=("TkDefaultFont", 11))
-        style.configure("CardValue.TLabel", background="#ffffff", foreground="#111827", font=("TkDefaultFont", 18, "bold"))
-        style.configure("CardHint.TLabel", background="#ffffff", foreground="#6b7280", font=("TkDefaultFont", 9))
-        style.configure("Treeview", rowheight=24)
-        style.configure("Treeview.Heading", font=("TkDefaultFont", 10, "bold"))
+        configure_gui_style(window=self.window, style=ttk.Style())
 
     def _set_interval_labels(self) -> None:
         language = self.language_code
@@ -205,22 +195,22 @@ class DiskWriteWatcherApp:
         self.text_widgets["timing_group"] = timing_group
         sample_label = ttk.Label(timing_group)
         sample_label.grid(row=0, column=0, sticky="w", pady=3)
-        sample_combo = ttk.Combobox(timing_group, textvariable=self.sample_interval, width=14, state="readonly")
-        sample_combo.grid(row=0, column=1, sticky="w", padx=(10, 0), pady=3)
+        sample_selector = self._enum_selector(timing_group, "sample_interval", self.sample_interval)
+        sample_selector.grid(row=0, column=1, sticky="w", padx=(10, 0), pady=3)
         summary_label = ttk.Label(timing_group)
         summary_label.grid(row=1, column=0, sticky="w", pady=3)
-        summary_combo = ttk.Combobox(timing_group, textvariable=self.summary_interval, width=14, state="readonly")
-        summary_combo.grid(row=1, column=1, sticky="w", padx=(10, 0), pady=3)
+        summary_selector = self._enum_selector(timing_group, "summary_interval", self.summary_interval)
+        summary_selector.grid(row=1, column=1, sticky="w", padx=(10, 0), pady=3)
         refresh_label = ttk.Label(timing_group)
         refresh_label.grid(row=2, column=0, sticky="w", pady=3)
-        refresh_combo = ttk.Combobox(timing_group, textvariable=self.auto_refresh_interval, width=14, state="readonly")
-        refresh_combo.grid(row=2, column=1, sticky="w", padx=(10, 0), pady=3)
+        refresh_selector = self._enum_selector(timing_group, "refresh_interval", self.auto_refresh_interval)
+        refresh_selector.grid(row=2, column=1, sticky="w", padx=(10, 0), pady=3)
         self.text_widgets["sample_interval_label"] = sample_label
         self.text_widgets["summary_interval_label"] = summary_label
         self.text_widgets["refresh_interval_label"] = refresh_label
-        self.text_widgets["sample_interval_combo"] = sample_combo
-        self.text_widgets["summary_interval_combo"] = summary_combo
-        self.text_widgets["refresh_interval_combo"] = refresh_combo
+        self.text_widgets["sample_interval_selector"] = sample_selector
+        self.text_widgets["summary_interval_selector"] = summary_selector
+        self.text_widgets["refresh_interval_selector"] = refresh_selector
 
         display_group = ttk.LabelFrame(controls, padding=10)
         display_group.grid(row=0, column=2, sticky="nsew", padx=(8, 0))
@@ -233,15 +223,14 @@ class DiskWriteWatcherApp:
         filter_entry.bind("<Return>", lambda _event: self.refresh())
         language_label = ttk.Label(display_group)
         language_label.grid(row=1, column=0, sticky="w", pady=3)
-        language_combo = ttk.Combobox(
+        language_selector = self._enum_selector(
             display_group,
-            textvariable=self.language,
-            values=tuple(LANGUAGE_DISPLAY.keys()),
-            width=14,
-            state="readonly",
+            "language",
+            self.language,
+            on_select=self._change_language,
         )
-        language_combo.grid(row=1, column=1, sticky="w", padx=(10, 0), pady=3)
-        language_combo.bind("<<ComboboxSelected>>", lambda _event: self._change_language())
+        self._set_enum_selector_values("language", tuple(LANGUAGE_DISPLAY.keys()))
+        language_selector.grid(row=1, column=1, sticky="w", padx=(10, 0), pady=3)
         auto_check = ttk.Checkbutton(display_group, variable=self.auto_refresh, command=self._schedule_auto_refresh)
         auto_check.grid(row=2, column=0, columnspan=2, sticky="w", pady=3)
         self.text_widgets["filter_label"] = filter_label
@@ -265,13 +254,33 @@ class DiskWriteWatcherApp:
         raw_frame = ttk.Frame(notebook, style="Section.TFrame")
         raw_frame.rowconfigure(0, weight=1)
         raw_frame.columnconfigure(0, weight=1)
-        self.raw_text = tk.Text(raw_frame, wrap="none", height=10)
+        self.raw_text = tk.Text(raw_frame, wrap="none", height=10, **text_widget_options())
         self.raw_text.grid(row=0, column=0, sticky="nsew")
         raw_scroll = ttk.Scrollbar(raw_frame, orient="vertical", command=self.raw_text.yview)
         raw_scroll.grid(row=0, column=1, sticky="ns")
         self.raw_text.configure(yscrollcommand=raw_scroll.set)
         notebook.add(raw_frame, text="")
         self.notebook_tabs["raw_summary"] = raw_frame
+
+    def _enum_selector(
+        self,
+        parent: tk.Misc,
+        key: str,
+        variable: tk.StringVar,
+        *,
+        on_select: object | None = None,
+    ) -> ttk.Menubutton:
+        selector = ttk.Menubutton(parent, textvariable=variable, width=14)
+        menu = tk.Menu(selector, tearoff=False)
+        selector.configure(menu=menu)
+        self.enum_selectors[key] = (menu, variable, on_select)
+        return selector
+
+    def _set_enum_selector_values(self, key: str, values: tuple[str, ...]) -> None:
+        menu, variable, on_select = self.enum_selectors[key]
+        menu.delete(0, "end")
+        for value in values:
+            menu.add_radiobutton(label=value, value=value, variable=variable, command=on_select)
 
     def _codex_tab(self, notebook: ttk.Notebook) -> ttk.Treeview:
         frame = ttk.Frame(notebook, style="Section.TFrame")
@@ -302,7 +311,7 @@ class DiskWriteWatcherApp:
         self.text_widgets["refresh_codex_diagnostics"] = refresh_button
         self.text_widgets["codex_file_size_watch_hint"] = hint
 
-        self.codex_storage_text = tk.Text(frame, wrap="word", height=8)
+        self.codex_storage_text = tk.Text(frame, wrap="word", height=8, **text_widget_options())
         self.codex_storage_text.grid(row=3, column=0, sticky="nsew", padx=8, pady=(0, 8))
         notebook.add(frame, text="")
         self.notebook_tabs["codex_diagnostics"] = frame
@@ -365,17 +374,25 @@ class DiskWriteWatcherApp:
             if widget is not None:
                 widget.configure(text=labels[label_key])  # type: ignore[attr-defined]
 
-        sample_combo = self.text_widgets["sample_interval_combo"]
-        summary_combo = self.text_widgets["summary_interval_combo"]
-        refresh_combo = self.text_widgets["refresh_interval_combo"]
-        sample_combo.configure(  # type: ignore[attr-defined]
-            values=(interval_label(60, self.language_code, test=True), interval_label(300, self.language_code))
+        self._set_enum_selector_values(
+            "sample_interval",
+            (interval_label(60, self.language_code, test=True), interval_label(300, self.language_code)),
         )
-        summary_combo.configure(  # type: ignore[attr-defined]
-            values=(interval_label(60, self.language_code, test=True), interval_label(300, self.language_code), interval_label(1800, self.language_code))
+        self._set_enum_selector_values(
+            "summary_interval",
+            (
+                interval_label(60, self.language_code, test=True),
+                interval_label(300, self.language_code),
+                interval_label(1800, self.language_code),
+            ),
         )
-        refresh_combo.configure(  # type: ignore[attr-defined]
-            values=(interval_label(5, self.language_code), interval_label(15, self.language_code), interval_label(60, self.language_code))
+        self._set_enum_selector_values(
+            "refresh_interval",
+            (
+                interval_label(5, self.language_code),
+                interval_label(15, self.language_code),
+                interval_label(60, self.language_code),
+            ),
         )
 
         for key, frame in self.notebook_tabs.items():
